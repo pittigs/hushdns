@@ -70,6 +70,8 @@ flowchart TD
   - **`/admin` (Admin-Panel):** Geschützt durch Passwort-Setup beim Erststart (abgesichert durch einen einmaligen **Einrichtungs-Token** aus dem Server-Log) oder per `DNS_ADMIN_PASSWORD`. Bietet die Bereiche **Dashboard**, **Freigaben** (Genehmigen/Ablehnen von Nutzer-Anfragen, direkte temporäre/unbefristete IP+MAC-Ausnahmen, Liste bekannter LAN-Clients), **Live Query-Log**, **Regeln**, **Blocklisten** und **Einstellungen**.
 - **Lokale DNS-Einträge (`A` & `AAAA`):** Eigene lokale Hostnamen (z. B. `nas.local` -> `192.168.1.50`) mit konfigurierbarer TTL werden noch *vor* Blocklist und Cache aufgelöst (`LocalDnsStore`) und lassen sich im Tab **Einstellungen** verwalten.
 - **Interaktives Donut/PieChart & 24h-Aktivitätschart:** Visualisierung der Query-Verteilung (*Blockiert*, *Cache-Hit*, *Upstream*, *Lokal-DNS*, *Bypass*, *Fehler*) per interaktivem SVG-Donut-Chart (`QueryPieChart`), kombiniert mit KPI-Karten, einem 24-Stunden-Aktivitätsdiagramm (UTC) sowie Top-Blockierten, Top-Erlaubten und Top-Clients.
+- **Allowlist vor Blocklist, inklusive Subdomains:** Eine Freigabe gilt für die Domain **und alle ihre Subdomains** – genau wie eine Sperre. Wer `example.com` freigibt, gibt damit auch `www.example.com` und `ads.example.com` frei, selbst wenn diese auf einer Blockliste stehen. Freigaben daher so genau wie möglich setzen (z. B. `cdn.example.com` statt `example.com`).
+- **Schnelle Antworten:** Gesperrte und gecachte Domains werden in rund 0,04 ms beantwortet. Damit Nutzer möglichst selten auf den Upstream warten, werden häufig genutzte Einträge kurz vor Ablauf im Hintergrund erneuert (**Prefetch**), gerade abgelaufene Einträge sofort mit TTL 30 s ausgeliefert und parallel aktualisiert (**Serve-Stale**, RFC 8767) und die verschlüsselte DoH-Verbindung offen gehalten. Optional können Cache-Misses parallel an zwei Upstreams gehen (**Race-Modus**). Messen lässt sich das mit [`scripts/dnsbench.py`](scripts/dnsbench.py).
 - **Live Query-Log via WebSocket (`/api/ws`):** Echtzeit-Streaming aller DNS-Anfragen im Admin-Panel mit Textsuche, Status-Filter und 1-Klick-Aktionen zum sofortigen Blockieren oder Freigeben einer Domain.
 
 ---
@@ -226,6 +228,8 @@ curl -fsS http://127.0.0.1:8080/api/health
 
 Das Docker-Image nutzt den Endpunkt für seinen `HEALTHCHECK`. Unter systemd kann er z. B. von einem externen Monitoring oder einem Timer abgefragt werden.
 
+Detaillierte DNS-Kennzahlen (Anfragen gesamt, blockiert, Cache-Treffer, Serve-Stale, Prefetches, mittlere Upstream-Latenz) liefert `GET /api/admin/metrics`. Dieser Endpunkt erfordert eine Admin-Anmeldung, weil Anfragevolumen Rückschlüsse auf die Nutzung des Netzwerks erlauben.
+
 ### Update vom älteren Root-Container
 
 Images vor Roadmap-Punkt 3i liefen als root, daher gehört ein bestehendes Datenverzeichnis noch root. Einmalig vor dem Start des neuen Images anpassen:
@@ -255,6 +259,10 @@ Alle Optionen stammen direkt aus [`crates/app/src/main.rs`](crates/app/src/main.
 | `--reset-admin-password` | `DNS_RESET_ADMIN_PASSWORD` | `false` | `false` | Passwort-Wiederherstellung: überschreibt ein bestehendes Admin-Passwort mit `DNS_ADMIN_PASSWORD` und meldet alle Admin-Sitzungen ab. Nach dem Neustart wieder entfernen. |
 | `--trust-proxy-headers` | `DNS_TRUST_PROXY_HEADERS` | `false` | `false` | Übernimmt `X-Forwarded-For` / `X-Real-IP` als Client-IP, **nur** wenn die Verbindung von Loopback kommt (lokaler Reverse Proxy). Ohne lokalen Proxy deaktiviert lassen, siehe [Reverse Proxy](#betrieb-hinter-einem-reverse-proxy). |
 | `--skip-initial-sync` | `DNS_SKIP_INITIAL_SYNC` | `false` | `false` | Überspringt den initialen sowie periodischen Blocklisten-Download (für Offline-Tests) |
+| `--serve-stale <true\|false>` | `DNS_SERVE_STALE` | `true` | `true` | Gerade abgelaufene Cache-Einträge sofort (TTL 30 s) beantworten und im Hintergrund aktualisieren (RFC 8767). Hilft auch, wenn der Upstream kurz nicht erreichbar ist. |
+| `--serve-stale-window-secs <S>` | `DNS_SERVE_STALE_WINDOW_SECS` | `86400` | `86400` | Wie lange nach Ablauf ein Eintrag noch „stale“ ausgeliefert werden darf (Sekunden). |
+| `--prefetch <true\|false>` | `DNS_PREFETCH` | `true` | `true` | Häufig genutzte Cache-Einträge kurz vor Ablauf im Hintergrund erneuern. |
+| `--race-upstreams` | `DNS_RACE_UPSTREAMS` | `false` | `false` | Cache-Misses parallel an die ersten zwei Upstreams senden und die erste gültige Antwort nutzen. Schneller, verdoppelt aber den Upstream-Verkehr bei Cache-Misses. |
 | – | `RUST_LOG` | `dns_blocker=info,dns_blocker_core=info,dns_blocker_api=info` | – | Log-Level-Filter via `tracing-subscriber` |
 
 Im Docker-Image sind `DNS_PORT=53`, `WEB_PORT=8080` und `DNS_DB_PATH=/data/dns_blocker.db` als Umgebungsvariablen vorbelegt und lassen sich per `-e` bzw. `environment:` überschreiben.
