@@ -86,6 +86,9 @@ pub struct BypassRequest {
     pub id: i64,
     pub client_ip: String,
     pub client_mac: Option<String>,
+    /// `true` only if `client_mac` came from the server's ARP table; a
+    /// client-supplied MAC is unauthenticated and must be checked by the admin.
+    pub mac_verified: bool,
     pub device_name: Option<String>,
     pub reason: Option<String>,
     pub duration_minutes: i64,
@@ -257,7 +260,8 @@ impl Database {
                 status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected')) DEFAULT 'pending',
                 created_at TEXT NOT NULL,
                 decided_at TEXT,
-                admin_note TEXT
+                admin_note TEXT,
+                mac_verified INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS local_dns_records (
@@ -273,20 +277,19 @@ impl Database {
         )?;
 
         // Safe migration for existing databases lacking client_mac in query_logs
-        let mut has_client_mac = false;
-        {
-            let mut stmt = conn.prepare("PRAGMA table_info(query_logs)")?;
-            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            for col in cols.flatten() {
-                if col == "client_mac" {
-                    has_client_mac = true;
-                    break;
-                }
-            }
-        }
-        if !has_client_mac {
+        if !table_has_column(&conn, "query_logs", "client_mac")? {
             conn.execute("ALTER TABLE query_logs ADD COLUMN client_mac TEXT", [])?;
             info!("Migrated query_logs table to include client_mac");
+        }
+
+        // Existing bypass_requests rows predate MAC provenance tracking; their
+        // origin is unknown, so they default to unverified.
+        if !table_has_column(&conn, "bypass_requests", "mac_verified")? {
+            conn.execute(
+                "ALTER TABLE bypass_requests ADD COLUMN mac_verified INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            info!("Migrated bypass_requests table to include mac_verified");
         }
 
         // Remove legacy default blocklists if present (while preserving custom user-added URLs)
@@ -867,6 +870,7 @@ impl Database {
         &self,
         client_ip: &str,
         client_mac: Option<&str>,
+        mac_verified: bool,
         device_name: Option<&str>,
         reason: Option<&str>,
         duration_minutes: i64,
@@ -874,15 +878,16 @@ impl Database {
         let conn = self.writer();
         let now = Utc::now().to_rfc3339();
         conn.execute(
-            "INSERT INTO bypass_requests (client_ip, client_mac, device_name, reason, duration_minutes, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-            params![client_ip, client_mac, device_name, reason, duration_minutes, now],
+            "INSERT INTO bypass_requests (client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, mac_verified)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)",
+            params![client_ip, client_mac, device_name, reason, duration_minutes, now, mac_verified && client_mac.is_some()],
         )?;
         let id = conn.last_insert_rowid();
         Ok(BypassRequest {
             id,
             client_ip: client_ip.to_string(),
             client_mac: client_mac.map(str::to_string),
+            mac_verified: mac_verified && client_mac.is_some(),
             device_name: device_name.map(str::to_string),
             reason: reason.map(str::to_string),
             duration_minutes,
@@ -920,7 +925,7 @@ impl Database {
     ) -> Result<Vec<BypassRequest>> {
         let conn = self.reader();
         let mut stmt = conn.prepare(
-            "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note
+            "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note, mac_verified
              FROM bypass_requests
              WHERE client_ip = ?1 OR (?2 IS NOT NULL AND client_mac = ?2)
              ORDER BY id DESC LIMIT 20",
@@ -936,7 +941,7 @@ impl Database {
     pub fn list_all_bypass_requests(&self) -> Result<Vec<BypassRequest>> {
         let conn = self.reader();
         let mut stmt = conn.prepare(
-            "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note
+            "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note, mac_verified
              FROM bypass_requests
              ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, id DESC
              LIMIT 100",
@@ -953,7 +958,7 @@ impl Database {
         let conn = self.reader();
         let req = conn
             .query_row(
-                "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note
+                "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note, mac_verified
                  FROM bypass_requests WHERE id = ?1",
                 params![id],
                 map_bypass_request,
@@ -1116,6 +1121,17 @@ impl Database {
     }
 }
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for col in cols {
+        if col? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn map_bypass_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<BypassRequest> {
     Ok(BypassRequest {
         id: r.get(0)?,
@@ -1128,6 +1144,7 @@ fn map_bypass_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<BypassRequest> 
         created_at: r.get(7)?,
         decided_at: r.get(8)?,
         admin_note: r.get(9)?,
+        mac_verified: r.get::<_, i64>(10)? != 0,
     })
 }
 
@@ -1243,6 +1260,73 @@ mod tests {
         db.call(|db| db.set_setting("k", "v")).await.unwrap();
         let v = db.call(|db| db.get_setting("k")).await.unwrap();
         assert_eq!(v.as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn test_bypass_request_mac_verified_roundtrip() {
+        let db = Database::open(":memory:").unwrap();
+        let arp = db
+            .create_bypass_request("10.0.0.5", Some("aa:bb:cc:dd:ee:ff"), true, None, None, 30)
+            .unwrap();
+        let user = db
+            .create_bypass_request("10.0.0.6", Some("11:22:33:44:55:66"), false, None, None, 30)
+            .unwrap();
+        // "verified" without any MAC is meaningless and stored as false
+        let none = db
+            .create_bypass_request("10.0.0.7", None, true, None, None, 30)
+            .unwrap();
+        assert!(arp.mac_verified);
+        assert!(!user.mac_verified);
+        assert!(!none.mac_verified);
+
+        assert!(db.get_bypass_request(arp.id).unwrap().unwrap().mac_verified);
+        assert!(
+            !db.get_bypass_request(user.id)
+                .unwrap()
+                .unwrap()
+                .mac_verified
+        );
+        let all = db.list_all_bypass_requests().unwrap();
+        assert_eq!(all.iter().filter(|r| r.mac_verified).count(), 1);
+        let mine = db
+            .list_bypass_requests_for_client("10.0.0.5", None)
+            .unwrap();
+        assert!(mine[0].mac_verified);
+    }
+
+    #[test]
+    fn test_migration_adds_mac_verified_defaulting_to_false() {
+        let path = temp_db_path("mac_verified_migration");
+        cleanup_db_files(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bypass_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_ip TEXT NOT NULL,
+                    client_mac TEXT,
+                    device_name TEXT,
+                    reason TEXT,
+                    duration_minutes INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT,
+                    admin_note TEXT
+                );
+                INSERT INTO bypass_requests (client_ip, client_mac, duration_minutes, created_at)
+                VALUES ('10.0.0.9', 'aa:bb:cc:dd:ee:ff', 30, '2026-01-01T00:00:00+00:00');",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let reqs = db.list_all_bypass_requests().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].client_mac.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+        assert!(!reqs[0].mac_verified);
+        drop(db);
+        // Re-opening must not try to add the column twice
+        Database::open(&path).unwrap();
+        cleanup_db_files(&path);
     }
 
     #[test]

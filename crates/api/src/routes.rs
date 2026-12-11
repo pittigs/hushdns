@@ -514,6 +514,19 @@ async fn lookup_mac_with_fallback(arp: &ArpTable, ip_str: &str) -> Option<String
     None
 }
 
+/// Pick the MAC for a bypass request. The ARP table wins; a client-supplied
+/// MAC is only a fallback and is marked unverified so the admin can check it
+/// before approving (Phase 0 decision 3: keep it, admin verifies).
+fn resolve_request_mac(
+    arp_mac: Option<String>,
+    user_mac: Option<String>,
+) -> (Option<String>, bool) {
+    match (arp_mac, user_mac) {
+        (Some(arp), _) => (Some(arp), true),
+        (None, user) => (user, false),
+    }
+}
+
 async fn public_me(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -565,7 +578,7 @@ async fn create_bypass_request(
         Some("") | None => None,
         Some(raw) => Some(normalize_mac(raw).ok_or(StatusCode::BAD_REQUEST)?),
     };
-    let resolved_mac = arp_mac.or(user_mac);
+    let (resolved_mac, mac_verified) = resolve_request_mac(arp_mac, user_mac);
 
     let device_name = non_empty(payload.device_name);
     let reason = non_empty(payload.reason);
@@ -577,6 +590,7 @@ async fn create_bypass_request(
             db.create_bypass_request(
                 &client_ip,
                 resolved_mac.as_deref(),
+                mac_verified,
                 device_name.as_deref(),
                 reason.as_deref(),
                 duration_minutes,
@@ -585,8 +599,12 @@ async fn create_bypass_request(
         .await?;
 
     info!(
-        "New bypass request #{} from {} (MAC: {:?}) for {} min",
-        created.id, created.client_ip, created.client_mac, created.duration_minutes
+        "New bypass request #{} from {} (MAC: {:?}, verified: {}) for {} min",
+        created.id,
+        created.client_ip,
+        created.client_mac,
+        created.mac_verified,
+        created.duration_minutes
     );
     Ok(Json(created))
 }
@@ -1614,6 +1632,60 @@ mod tests {
             app.oneshot(req).await.unwrap().status(),
             StatusCode::CONFLICT
         );
+    }
+
+    #[test]
+    fn test_resolve_request_mac_prefers_arp() {
+        let arp = Some("aa:bb:cc:dd:ee:ff".to_string());
+        let user = Some("11:22:33:44:55:66".to_string());
+        assert_eq!(
+            resolve_request_mac(arp.clone(), user.clone()),
+            (arp.clone(), true)
+        );
+        assert_eq!(resolve_request_mac(arp.clone(), None), (arp, true));
+        assert_eq!(resolve_request_mac(None, user.clone()), (user, false));
+        assert_eq!(resolve_request_mac(None, None), (None, false));
+    }
+
+    fn public_bypass_request(peer: [u8; 4], body: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/public/bypass-requests")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(SocketAddr::from((peer, 40000))))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_client_supplied_mac_is_unverified() {
+        let (state, token) = test_app_state();
+        let app = build_router(state);
+        // TEST-NET-3 address: never present in the host ARP table
+        let resp = app
+            .clone()
+            .oneshot(public_bypass_request(
+                [203, 0, 113, 9],
+                r#"{"duration_minutes":30,"client_mac":"AA-BB-CC-DD-EE-01"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["client_mac"], "aa:bb:cc:dd:ee:01");
+        assert_eq!(body["mac_verified"], false);
+
+        // Admin list exposes the flag too
+        let req = Request::builder()
+            .uri("/api/admin/bypass-requests")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let list = json_body(app.oneshot(req).await.unwrap()).await;
+        assert_eq!(list[0]["mac_verified"], false);
     }
 
     fn ws_request(uri: &str, cookie: Option<&str>) -> Request<Body> {
