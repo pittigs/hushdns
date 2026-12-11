@@ -1417,19 +1417,52 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
     }
 }
 
+/// Cache policy for embedded frontend files. Vite emits content-hashed files
+/// under `assets/`, so they can be cached forever. Everything else (the SPA
+/// shell `index.html`) must be revalidated, so that after an upgrade the
+/// browser loads the new `index.html` and with it the new lazy-loaded chunks.
+const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
+const CACHE_REVALIDATE: &str = "no-cache";
+
 async fn static_handler(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let asset_path = if path.is_empty() { "index.html" } else { path };
 
-    match FrontendAssets::get(asset_path) {
-        Some(content) => {
-            let mime = mime_guess::from_path(asset_path).first_or_octet_stream();
-            ([(header::CONTENT_TYPE, mime.as_ref())], content.data).into_response()
-        }
-        None => match FrontendAssets::get("index.html") {
-            Some(content) => ([(header::CONTENT_TYPE, "text/html")], content.data).into_response(),
-            None => (StatusCode::NOT_FOUND, "Frontend not built yet").into_response(),
-        },
+    if let Some(content) = FrontendAssets::get(asset_path) {
+        let mime = mime_guess::from_path(asset_path).first_or_octet_stream();
+        let cache = if asset_path.starts_with("assets/") {
+            CACHE_IMMUTABLE
+        } else {
+            CACHE_REVALIDATE
+        };
+        return (
+            [
+                (header::CONTENT_TYPE, mime.as_ref()),
+                (header::CACHE_CONTROL, cache),
+            ],
+            content.data,
+        )
+            .into_response();
+    }
+
+    // A missing hashed asset (e.g. an old chunk after an upgrade) or an unknown
+    // API route must be a real 404. Answering with the HTML shell would make the
+    // browser try to execute HTML as JavaScript, or an API client parse HTML.
+    if asset_path.starts_with("assets/") || asset_path.starts_with("api/") {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+
+    // Client-side routes (e.g. /admin) get the SPA shell.
+    match FrontendAssets::get("index.html") {
+        Some(content) => (
+            [
+                (header::CONTENT_TYPE, "text/html"),
+                (header::CACHE_CONTROL, CACHE_REVALIDATE),
+            ],
+            content.data,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "Frontend not built yet").into_response(),
     }
 }
 
@@ -2300,5 +2333,52 @@ mod tests {
         ] {
             assert!(body.get(key).is_some(), "missing {key} in {body}");
         }
+    }
+
+    async fn get_path(app: &Router, path: &str) -> Response {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_static_missing_assets_and_api_routes_are_404() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state);
+        assert_eq!(
+            get_path(&app, "/assets/AdminPanel-oldhash.js")
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get_path(&app, "/api/does-not-exist").await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn test_static_spa_shell_revalidates_and_routes_fall_back() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state);
+        for path in ["/", "/admin"] {
+            let resp = get_path(&app, path).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                resp.headers()[header::CACHE_CONTROL],
+                CACHE_REVALIDATE,
+                "{path}"
+            );
+            assert!(resp.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html"));
+        }
+        // A real hashed asset is cached long-term
+        let asset = FrontendAssets::iter()
+            .find(|p| p.starts_with("assets/"))
+            .expect("frontend/dist must be built before testing");
+        let resp = get_path(&app, &format!("/{asset}")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], CACHE_IMMUTABLE);
     }
 }
