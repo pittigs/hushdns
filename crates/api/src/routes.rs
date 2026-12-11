@@ -487,12 +487,6 @@ async fn auth_setup(
     headers: HeaderMap,
     Json(payload): Json<AuthSetupPayload>,
 ) -> Result<Response, AppError> {
-    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
-    let now = std::time::Instant::now();
-    if !state.login_throttle.is_allowed(&throttle_key, now) {
-        return Err(StatusCode::TOO_MANY_REQUESTS.into());
-    }
-
     let existing = state
         .db
         .call(|db| db.get_setting("admin_password_hash"))
@@ -500,13 +494,22 @@ async fn auth_setup(
     if existing.is_some() {
         return Err(StatusCode::CONFLICT.into());
     }
+
+    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
+    // Counts the attempt up front; reset below once the token is correct.
+    if !state
+        .login_throttle
+        .try_acquire(&throttle_key, std::time::Instant::now())
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
+    }
     // First-run takeover protection: only someone who can read the server log
     // (and therefore the one-time token) may set the initial admin password.
     if !state.setup_token.verify(&payload.setup_token) {
-        state.login_throttle.record_failure(&throttle_key, now);
         warn!("Rejected admin setup from {throttle_key}: missing or invalid setup token");
         return Err(StatusCode::FORBIDDEN.into());
     }
+    state.login_throttle.reset(&throttle_key);
     if payload.password.len() < MIN_PASSWORD_LEN {
         return Err(StatusCode::BAD_REQUEST.into());
     }
@@ -518,7 +521,6 @@ async fn auth_setup(
         .call(move |db| db.set_setting("admin_password_hash", &hash))
         .await?;
     state.setup_token.consume();
-    state.login_throttle.reset(&throttle_key);
 
     new_session_response(&state, "Admin-Passwort eingerichtet").await
 }
@@ -530,8 +532,12 @@ async fn auth_login(
     Json(payload): Json<AuthPasswordPayload>,
 ) -> Result<Response, AppError> {
     let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
-    let now = std::time::Instant::now();
-    if !state.login_throttle.is_allowed(&throttle_key, now) {
+    // Counts the attempt before the slow PBKDF2 check, so concurrent requests
+    // cannot all pass the limit; a correct password resets it below.
+    if !state
+        .login_throttle
+        .try_acquire(&throttle_key, std::time::Instant::now())
+    {
         return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
@@ -542,7 +548,6 @@ async fn auth_login(
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
     if !check_password(payload.password, stored).await? {
-        state.login_throttle.record_failure(&throttle_key, now);
         return Err(StatusCode::UNAUTHORIZED.into());
     }
     state.login_throttle.reset(&throttle_key);
@@ -583,13 +588,16 @@ async fn admin_change_password(
 ) -> Result<Response, AppError> {
     ensure_admin(&state, &headers).await?;
 
-    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
-    let now = std::time::Instant::now();
-    if !state.login_throttle.is_allowed(&throttle_key, now) {
-        return Err(StatusCode::TOO_MANY_REQUESTS.into());
-    }
     if payload.new_password.len() < MIN_PASSWORD_LEN {
         return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
+    // Counts the attempt before the slow PBKDF2 check (see `auth_login`).
+    if !state
+        .login_throttle
+        .try_acquire(&throttle_key, std::time::Instant::now())
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     let stored = state
@@ -598,7 +606,6 @@ async fn admin_change_password(
         .await?
         .ok_or(StatusCode::FORBIDDEN)?;
     if !check_password(payload.current_password, stored).await? {
-        state.login_throttle.record_failure(&throttle_key, now);
         warn!("Rejected admin password change from {throttle_key}: wrong current password");
         return Err(StatusCode::FORBIDDEN.into());
     }
@@ -2050,6 +2057,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_parallel_logins_cannot_bypass_throttle() {
+        let (state, _token) = test_app_state();
+        state
+            .db
+            .set_setting(
+                "admin_password_hash",
+                &hash_password("right-secret").unwrap(),
+            )
+            .unwrap();
+        let app = build_router(state);
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..50 {
+            let app = app.clone();
+            tasks.spawn(async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([192, 168, 1, 66], 40000))))
+                    .body(Body::from(r#"{"password":"guess"}"#))
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            });
+        }
+        let mut verified = 0;
+        let mut throttled = 0;
+        while let Some(status) = tasks.join_next().await {
+            match status.unwrap() {
+                StatusCode::UNAUTHORIZED => verified += 1,
+                StatusCode::TOO_MANY_REQUESTS => throttled += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        // Only LOGIN_MAX_FAILURES requests ever reach the password check
+        assert_eq!(verified, crate::auth::LOGIN_MAX_FAILURES);
+        assert_eq!(throttled, 50 - crate::auth::LOGIN_MAX_FAILURES);
     }
 
     #[tokio::test]
