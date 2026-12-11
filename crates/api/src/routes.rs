@@ -4,6 +4,7 @@ use crate::auth::{
 };
 use crate::db::{BlocklistRecord, BypassRequest, CustomRule, Database, StatsSnapshot, StoredQuery};
 use crate::error::{is_constraint_violation, AppError};
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
@@ -123,11 +124,6 @@ struct QueryParams {
     limit: Option<usize>,
     search: Option<String>,
     status: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct WsQueryParams {
-    token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1223,20 +1219,19 @@ async fn admin_test_upstream(
 
 // --- WebSocket & Static Assets ---
 
+/// Live query stream. Authenticated only by session cookie or
+/// `Authorization: Bearer`; tokens in the URL would end up in access logs.
+/// Auth is checked before the upgrade so unauthenticated clients always get 401.
 async fn ws_handler(
-    ws: WebSocketUpgrade,
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<WsQueryParams>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
-    let token = extract_session_token(&headers).or(query.token);
-    let Some(t) = token else {
-        return Err(StatusCode::UNAUTHORIZED.into());
-    };
-    if !state.db.call(move |db| db.validate_session(&t)).await? {
-        return Err(StatusCode::UNAUTHORIZED.into());
+    ensure_admin(&state, &headers).await?;
+    match ws {
+        Ok(ws) => Ok(ws.on_upgrade(move |socket| handle_ws(socket, state))),
+        Err(rejection) => Ok(rejection.into_response()),
     }
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, state)))
 }
 
 async fn handle_ws(mut socket: WebSocket, state: AppState) {
@@ -1619,6 +1614,62 @@ mod tests {
             app.oneshot(req).await.unwrap().status(),
             StatusCode::CONFLICT
         );
+    }
+
+    fn ws_request(uri: &str, cookie: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==");
+        if let Some(token) = cookie {
+            builder = builder.header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            );
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_ws_rejects_query_token() {
+        let (state, token) = test_app_state();
+        let app = build_router(state);
+
+        // A valid token in the URL is no longer accepted
+        let resp = app
+            .clone()
+            .oneshot(ws_request(&format!("/api/ws?token={token}"), None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // No credentials at all
+        let resp = app
+            .clone()
+            .oneshot(ws_request("/api/ws", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Cookie passes auth (the upgrade itself can't complete in oneshot tests)
+        let resp = app
+            .clone()
+            .oneshot(ws_request("/api/ws", Some(&token)))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Bearer header passes auth too
+        let mut req = ws_request("/api/ws", None);
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        let resp = app.oneshot(req).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     fn setup_request(body: &str) -> Request<Body> {
