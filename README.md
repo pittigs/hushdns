@@ -129,7 +129,7 @@ docker run -d \
   --cap-drop ALL --cap-add NET_BIND_SERVICE \
   -v $(pwd)/data:/data \
   -e DNS_UPSTREAMS="https://doh.dns.sb/dns-query,udp://185.222.222.222:53" \
-  ghcr.io/<owner>/hushdns:latest
+  ghcr.io/pittigs/hushdns:latest
 ```
 
 > **Wichtig zur Netzwerkkonfiguration (`network_mode: host` vs. `ports:`):**
@@ -244,7 +244,7 @@ Das Projekt hieß früher `dns-blocker`. Beim Umstieg auf `hushdns` gilt:
   sudo chown -R hushdns:hushdns /var/lib/hushdns
   # danach Binary und Unit wie in Option C installieren und starten
   ```
-- **Docker:** Image `ghcr.io/<owner>/hushdns`, Container- und Servicename `hushdns`. Das `/data`-Volume kann unverändert weiterverwendet werden.
+- **Docker:** Image `ghcr.io/pittigs/hushdns`, Container- und Servicename `hushdns`. Das `/data`-Volume kann unverändert weiterverwendet werden.
 - **Umgebungsvariablen** (`DNS_PORT`, `DNS_ADMIN_PASSWORD`, …) bleiben gleich.
 - **Admin-Anmeldung:** Das Session-Cookie heißt jetzt `hushdns_session`; alle Admins müssen sich nach dem Update einmal neu anmelden.
 
@@ -302,7 +302,7 @@ Im Docker-Image sind `DNS_PORT=53`, `WEB_PORT=8080` und `DNS_DB_PATH=/data/hushd
 | **macOS** | `x86_64` | `x86_64-apple-darwin` | `macos-latest` | `.tar.gz` | Intel Macs |
 | **Windows** | `x86_64` | `x86_64-pc-windows-msvc` | `windows-latest` | `.zip` | Windows 10/11, Windows Server |
 
-### Multi-Arch Docker-Images (`ghcr.io/<owner>/hushdns`)
+### Multi-Arch Docker-Images (`ghcr.io/pittigs/hushdns`)
 
 | Docker-Plattform | Architektur | Einsatzbereich |
 | :--- | :--- | :--- |
