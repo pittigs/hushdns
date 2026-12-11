@@ -348,22 +348,48 @@ fn non_empty(value: Option<String>) -> Option<String> {
 /// enabled `--trust-proxy-headers` AND the TCP peer is loopback (a local
 /// reverse proxy). Otherwise any local process could spoof its address and
 /// sidestep the login throttle and per-IP limits.
+///
+/// The address is canonicalised: on a dual-stack listener IPv4 clients
+/// arrive as `::ffff:a.b.c.d`, which would not match ARP entries, DNS-side
+/// client IPs or bypasses, so they are reported as plain IPv4.
 fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr, trust_proxy_headers: bool) -> String {
-    if trust_proxy_headers && peer.ip().is_loopback() {
+    client_ip_addr(headers, peer, trust_proxy_headers)
+        .to_canonical()
+        .to_string()
+}
+
+fn client_ip_addr(headers: &HeaderMap, peer: SocketAddr, trust_proxy_headers: bool) -> IpAddr {
+    // `to_canonical` so a loopback proxy on `::ffff:127.0.0.1` counts too.
+    if trust_proxy_headers && peer.ip().to_canonical().is_loopback() {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(first) = xff.split(',').next() {
                 if let Ok(ip) = first.trim().parse::<IpAddr>() {
-                    return ip.to_string();
+                    return ip;
                 }
             }
         }
         if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
             if let Ok(ip) = xri.trim().parse::<IpAddr>() {
-                return ip.to_string();
+                return ip;
             }
         }
     }
-    peer.ip().to_string()
+    peer.ip()
+}
+
+/// Key for the login throttle and per-client rate limits. IPv4 addresses
+/// are used as-is; native IPv6 addresses are grouped by their /64, since one
+/// client typically controls a whole /64 and could otherwise rotate through
+/// addresses for fresh quotas.
+fn throttle_key(client_ip: &str) -> String {
+    match client_ip.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V6(v6)) => {
+            let prefix = u128::from(v6) & !((1u128 << 64) - 1);
+            format!("{}/64", Ipv6Addr::from(prefix))
+        }
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Err(_) => client_ip.to_string(),
+    }
 }
 
 // --- Health ---
@@ -495,7 +521,11 @@ async fn auth_setup(
         return Err(StatusCode::CONFLICT.into());
     }
 
-    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
+    let throttle_key = throttle_key(&extract_client_ip(
+        &headers,
+        peer,
+        state.trust_proxy_headers,
+    ));
     // Counts the attempt up front; reset below once the token is correct.
     if !state
         .login_throttle
@@ -531,7 +561,11 @@ async fn auth_login(
     headers: HeaderMap,
     Json(payload): Json<AuthPasswordPayload>,
 ) -> Result<Response, AppError> {
-    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
+    let throttle_key = throttle_key(&extract_client_ip(
+        &headers,
+        peer,
+        state.trust_proxy_headers,
+    ));
     // Counts the attempt before the slow PBKDF2 check, so concurrent requests
     // cannot all pass the limit; a correct password resets it below.
     if !state
@@ -591,7 +625,11 @@ async fn admin_change_password(
     if payload.new_password.len() < MIN_PASSWORD_LEN {
         return Err(StatusCode::BAD_REQUEST.into());
     }
-    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
+    let throttle_key = throttle_key(&extract_client_ip(
+        &headers,
+        peer,
+        state.trust_proxy_headers,
+    ));
     // Counts the attempt before the slow PBKDF2 check (see `auth_login`).
     if !state
         .login_throttle
@@ -690,7 +728,7 @@ async fn create_bypass_request(
     let client_ip = extract_client_ip(&headers, peer, state.trust_proxy_headers);
     if !state
         .bypass_request_limiter
-        .try_acquire(&client_ip, std::time::Instant::now())
+        .try_acquire(&throttle_key(&client_ip), std::time::Instant::now())
     {
         warn!("Bypass request rate limit hit for {client_ip}");
         return Err(StatusCode::TOO_MANY_REQUESTS.into());
@@ -2345,6 +2383,77 @@ mod tests {
         let mut bad = HeaderMap::new();
         bad.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
         assert_eq!(extract_client_ip(&bad, loopback, true), "127.0.0.1");
+    }
+
+    #[test]
+    fn test_extract_client_ip_canonicalises_ipv4_mapped() {
+        let headers = HeaderMap::new();
+        let mapped: SocketAddr = "[::ffff:192.168.1.20]:5000".parse().unwrap();
+        assert_eq!(extract_client_ip(&headers, mapped, false), "192.168.1.20");
+        let v6: SocketAddr = "[2001:db8::1]:5000".parse().unwrap();
+        assert_eq!(extract_client_ip(&headers, v6, false), "2001:db8::1");
+
+        // A mapped loopback proxy is still trusted, and mapped forwarded
+        // addresses are canonicalised as well
+        let mut xff = HeaderMap::new();
+        xff.insert("x-forwarded-for", "::ffff:203.0.113.9".parse().unwrap());
+        let mapped_lo: SocketAddr = "[::ffff:127.0.0.1]:5000".parse().unwrap();
+        assert_eq!(extract_client_ip(&xff, mapped_lo, true), "203.0.113.9");
+    }
+
+    #[test]
+    fn test_throttle_key_groups_ipv6_by_64() {
+        assert_eq!(throttle_key("192.168.1.20"), "192.168.1.20");
+        assert_eq!(throttle_key("::ffff:192.168.1.20"), "192.168.1.20");
+        assert_eq!(throttle_key("2001:db8:1:2:aaaa::1"), "2001:db8:1:2::/64");
+        assert_eq!(
+            throttle_key("2001:db8:1:2:ffff:ffff:ffff:ffff"),
+            throttle_key("2001:db8:1:2::1")
+        );
+        assert_ne!(
+            throttle_key("2001:db8:1:2::1"),
+            throttle_key("2001:db8:1:3::1")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_login_throttle_shared_across_ipv6_64() {
+        let (state, _token) = test_app_state();
+        state
+            .db
+            .set_setting(
+                "admin_password_hash",
+                &hash_password("right-secret").unwrap(),
+            )
+            .unwrap();
+        let app = build_router(state);
+        let login = |peer: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+                .body(Body::from(r#"{"password":"guess"}"#))
+                .unwrap()
+        };
+        // Every guess comes from a different address in the same /64
+        for i in 0..crate::auth::LOGIN_MAX_FAILURES {
+            let resp = app
+                .clone()
+                .oneshot(login(&format!("[2001:db8::{:x}]:4000", i + 1)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let resp = app
+            .clone()
+            .oneshot(login("[2001:db8::beef]:4000"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        // Another /64 is unaffected
+        let resp = app.oneshot(login("[2001:db8:0:1::1]:4000")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     async fn public_me_ip(state: AppState) -> serde_json::Value {
