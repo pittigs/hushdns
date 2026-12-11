@@ -1,8 +1,21 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { api, AuthStatus } from './api';
 import UserPortal from './components/UserPortal';
-import AdminAuthView from './components/AdminAuthView';
-import AdminPanel from './components/AdminPanel';
+
+// Admin code is split into separate chunks so the user portal stays light.
+const AdminAuthView = lazy(() => import('./components/AdminAuthView'));
+const AdminPanel = lazy(() => import('./components/AdminPanel'));
+
+function FullScreenMessage({ text }: { text: string }) {
+  return (
+    <div
+      role="status"
+      className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400"
+    >
+      {text}
+    </div>
+  );
+}
 
 export default function App() {
   const [route, setRoute] = useState<'portal' | 'admin'>(() =>
@@ -46,29 +59,28 @@ export default function App() {
   }
 
   if (!authStatus) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">
-        Prüfe Sitzung…
-      </div>
-    );
-  }
-
-  if (!authStatus.authenticated) {
-    return (
-      <AdminAuthView
-        configured={authStatus.configured}
-        onAuthenticated={refreshAuth}
-        onBackToPortal={() => navigate('portal')}
-      />
-    );
+    return <FullScreenMessage text="Prüfe Sitzung…" />;
   }
 
   return (
-    <AdminPanel
-      onOpenPortal={() => navigate('portal')}
-      onUnauthorized={() =>
-        setAuthStatus((prev) => ({ configured: prev?.configured ?? true, authenticated: false }))
-      }
-    />
+    <Suspense fallback={<FullScreenMessage text="Lade Admin-Bereich…" />}>
+      {authStatus.authenticated ? (
+        <AdminPanel
+          onOpenPortal={() => navigate('portal')}
+          onUnauthorized={() =>
+            setAuthStatus((prev) => ({
+              configured: prev?.configured ?? true,
+              authenticated: false,
+            }))
+          }
+        />
+      ) : (
+        <AdminAuthView
+          configured={authStatus.configured}
+          onAuthenticated={refreshAuth}
+          onBackToPortal={() => navigate('portal')}
+        />
+      )}
+    </Suspense>
   );
 }
