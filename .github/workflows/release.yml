@@ -11,9 +11,10 @@ on:
         required: false
         default: ""
 
+# Least privilege: read-only by default, write scopes only on the jobs that
+# need them (docker -> packages, release -> contents).
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -116,11 +117,19 @@ jobs:
       - name: Resolve release version label
         id: meta
         shell: bash
+        # The manual input is passed via env (not ${{ }} inside the script) to
+        # avoid shell injection, and restricted to a safe filename charset.
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          elif [[ -n "${{ github.event.inputs.version }}" ]]; then
-            echo "tag=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            if [[ ! "${INPUT_VERSION}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::version input may only contain A-Z a-z 0-9 . _ -"
+              exit 1
+            fi
+            echo "tag=${INPUT_VERSION}" >> "$GITHUB_OUTPUT"
           else
             echo "tag=dev-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           fi
@@ -154,7 +163,9 @@ jobs:
           $binPath = "target\${{ matrix.target }}\release\dns-blocker${{ matrix.bin_ext }}"
           Compress-Archive -Path $binPath -DestinationPath "dist\$archive" -Force
           $hash = (Get-FileHash "dist\$archive" -Algorithm SHA256).Hash.ToLower()
-          Set-Content -Path "dist\$archive.sha256" -Value "$hash  $archive" -Encoding ascii
+          # LF line ending (Set-Content would write CRLF and break
+          # `sha256sum -c SHA256SUMS.txt` on Linux for the Windows entry).
+          [IO.File]::WriteAllText("$PWD\dist\$archive.sha256", "$hash  $archive`n")
 
       - name: Upload packaged binary artifact
         uses: actions/upload-artifact@v4
@@ -169,6 +180,9 @@ jobs:
   docker:
     name: Build & Push Multi-Arch Docker Image
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -195,7 +209,9 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            # Pre-releases (v0.1.0-rc1) must not move `latest`; metadata-action
+            # already skips {{major}}.{{minor}} for semver pre-releases.
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
       - name: Build and push multi-arch Docker image
         uses: docker/build-push-action@v6
@@ -216,6 +232,8 @@ jobs:
     needs: [build-binaries, docker]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all packaged binary artifacts
         uses: actions/download-artifact@v4
@@ -228,12 +246,21 @@ jobs:
         shell: bash
         run: |
           cd release-assets
-          LC_ALL=C sort -k2 -o SHA256SUMS.txt *.sha256
+          # Expect 6 targets; fail loudly instead of publishing a partial set.
+          shopt -s nullglob
+          sums=(./*.sha256)
+          count=${#sums[@]}
+          if [[ "$count" -ne 6 ]]; then
+            echo "::error::expected 6 checksum files, got $count"; exit 1
+          fi
+          LC_ALL=C sort -k2 -o SHA256SUMS.txt -- "${sums[@]}"
+          sha256sum -c SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             release-assets/*.tar.gz
             release-assets/*.zip
