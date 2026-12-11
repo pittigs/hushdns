@@ -1,0 +1,509 @@
+use crate::arp::ArpTable;
+use crate::bypass::BypassManager;
+use crate::cache::DnsCache;
+use crate::filter::FilterEngine;
+use crate::local_dns::LocalDnsStore;
+use crate::upstream::UpstreamResolver;
+use anyhow::Result;
+use arc_swap::ArcSwap;
+use chrono::{DateTime, Utc};
+use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::rr::{RData, Record, RecordType};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::broadcast;
+use tracing::{debug, error, info, warn};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum QueryStatus {
+    Blocked,
+    Bypassed,
+    Cached,
+    Forwarded,
+    Local,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueryEvent {
+    pub timestamp: DateTime<Utc>,
+    pub client_ip: String,
+    pub client_mac: Option<String>,
+    pub domain: String,
+    pub query_type: String,
+    pub status: QueryStatus,
+    pub upstream: Option<String>,
+    pub latency_ms: f64,
+}
+
+pub struct DnsServer {
+    filter: Arc<FilterEngine>,
+    cache: Arc<DnsCache>,
+    upstream: ArcSwap<UpstreamResolver>,
+    bypass: Arc<BypassManager>,
+    arp: Arc<ArpTable>,
+    local_dns: Arc<LocalDnsStore>,
+    event_tx: broadcast::Sender<QueryEvent>,
+}
+
+impl DnsServer {
+    pub fn new(
+        filter: Arc<FilterEngine>,
+        upstream: Arc<UpstreamResolver>,
+        bypass: Arc<BypassManager>,
+        arp: Arc<ArpTable>,
+        local_dns: Arc<LocalDnsStore>,
+        cache_capacity: u64,
+    ) -> (Arc<Self>, broadcast::Receiver<QueryEvent>) {
+        let (event_tx, event_rx) = broadcast::channel(4096);
+        let server = Arc::new(Self {
+            filter,
+            cache: Arc::new(DnsCache::new(cache_capacity)),
+            upstream: ArcSwap::from(upstream),
+            bypass,
+            arp,
+            local_dns,
+            event_tx,
+        });
+        (server, event_rx)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<QueryEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn cache(&self) -> Arc<DnsCache> {
+        self.cache.clone()
+    }
+
+    pub fn replace_upstream(&self, new_resolver: Arc<UpstreamResolver>) {
+        self.upstream.store(new_resolver);
+    }
+
+    pub fn current_upstreams(&self) -> Vec<String> {
+        self.upstream.load().configured_upstreams()
+    }
+
+    /// Start both UDP and TCP DNS listeners on `bind_addr` (e.g., `0.0.0.0:5335`)
+    pub async fn run(self: Arc<Self>, bind_addr: SocketAddr) -> Result<()> {
+        let udp_socket = Arc::new(UdpSocket::bind(bind_addr).await?);
+        let tcp_listener = TcpListener::bind(bind_addr).await?;
+
+        info!(
+            "DNS server listening on UDP & TCP {} (upstreams: {:?})",
+            bind_addr,
+            self.current_upstreams()
+        );
+
+        let udp_server = self.clone();
+        let udp_task = tokio::spawn(async move {
+            udp_server.run_udp_loop(udp_socket).await;
+        });
+
+        let tcp_server = self.clone();
+        let tcp_task = tokio::spawn(async move {
+            tcp_server.run_tcp_loop(tcp_listener).await;
+        });
+
+        tokio::try_join!(udp_task, tcp_task)?;
+        Ok(())
+    }
+
+    async fn run_udp_loop(self: Arc<Self>, socket: Arc<UdpSocket>) {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            match socket.recv_from(&mut buf).await {
+                Ok((len, peer)) => {
+                    let packet = buf[..len].to_vec();
+                    let srv = self.clone();
+                    let sock = socket.clone();
+                    tokio::spawn(async move {
+                        if let Some(response) = srv.handle_packet(&packet, peer).await {
+                            if let Err(e) = sock.send_to(&response, peer).await {
+                                warn!("Failed to send UDP response to {}: {}", peer, e);
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    error!("UDP recv_from error: {}", e);
+                }
+            }
+        }
+    }
+
+    async fn run_tcp_loop(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            match listener.accept().await {
+                Ok((mut stream, peer)) => {
+                    let srv = self.clone();
+                    tokio::spawn(async move {
+                        let mut len_buf = [0u8; 2];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let msg_len = u16::from_be_bytes(len_buf) as usize;
+                        if msg_len == 0 || msg_len > 65535 {
+                            return;
+                        }
+                        let mut packet = vec![0u8; msg_len];
+                        if stream.read_exact(&mut packet).await.is_err() {
+                            return;
+                        }
+
+                        if let Some(response) = srv.handle_packet(&packet, peer).await {
+                            let resp_len = (response.len() as u16).to_be_bytes();
+                            let _ = stream.write_all(&resp_len).await;
+                            let _ = stream.write_all(&response).await;
+                        }
+                    });
+                }
+                Err(e) => {
+                    error!("TCP accept error: {}", e);
+                }
+            }
+        }
+    }
+
+    async fn handle_packet(&self, packet: &[u8], peer: SocketAddr) -> Option<Vec<u8>> {
+        let start = Instant::now();
+        let request = match Message::from_vec(packet) {
+            Ok(msg) => msg,
+            Err(e) => {
+                warn!("Invalid DNS packet from {}: {}", peer, e);
+                return None;
+            }
+        };
+
+        let query = match request.queries().first() {
+            Some(q) => q,
+            None => return None,
+        };
+
+        let domain = query.name().to_utf8().trim_end_matches('.').to_string();
+        let qtype = query.query_type();
+        let qtype_str = qtype.to_string();
+        let client_ip = peer.ip().to_string();
+        let client_mac = self.arp.lookup(peer.ip());
+
+        // 0. Check Local DNS overrides FIRST (before blocklist & cache)
+        if let Some((ip, ttl)) = self.local_dns.lookup(&domain, qtype) {
+            let reply = build_local_response(&request, query.name().clone(), ip, ttl);
+            let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+            debug!(
+                "LOCAL {} ({}) -> {} (ttl={}s) for {} in {:.2}ms",
+                domain, qtype_str, ip, ttl, client_ip, latency_ms
+            );
+
+            let _ = self.event_tx.send(QueryEvent {
+                timestamp: Utc::now(),
+                client_ip,
+                client_mac,
+                domain,
+                query_type: qtype_str,
+                status: QueryStatus::Local,
+                upstream: Some("local-dns".to_string()),
+                latency_ms,
+            });
+
+            return reply.to_vec().ok();
+        }
+
+        let would_block = self.filter.is_blocked(&domain);
+        let is_bypassed = self
+            .bypass
+            .active_bypass_for(&client_ip, client_mac.as_deref())
+            .is_some();
+
+        // 1. Block unless the client has an active bypass
+        if would_block && !is_bypassed {
+            let reply = build_blocked_response(&request, query.name().clone(), qtype);
+            let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+            debug!(
+                "BLOCKED {} ({}) for {} in {:.2}ms",
+                domain, qtype_str, client_ip, latency_ms
+            );
+
+            let _ = self.event_tx.send(QueryEvent {
+                timestamp: Utc::now(),
+                client_ip,
+                client_mac,
+                domain,
+                query_type: qtype_str,
+                status: QueryStatus::Blocked,
+                upstream: None,
+                latency_ms,
+            });
+
+            return reply.to_vec().ok();
+        }
+
+        // 2. Check In-Memory TTL Cache
+        let cache_key = format!("{}:{}", domain.to_ascii_lowercase(), qtype_str);
+        if let Some(cached_bytes) = self.cache.get(&cache_key, request.id()).await {
+            let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let status = if would_block && is_bypassed {
+                QueryStatus::Bypassed
+            } else {
+                QueryStatus::Cached
+            };
+            debug!(
+                "CACHED/{:?} {} ({}) for {} in {:.2}ms",
+                status, domain, qtype_str, client_ip, latency_ms
+            );
+
+            let _ = self.event_tx.send(QueryEvent {
+                timestamp: Utc::now(),
+                client_ip,
+                client_mac,
+                domain,
+                query_type: qtype_str,
+                status,
+                upstream: Some("cache".to_string()),
+                latency_ms,
+            });
+
+            return Some(cached_bytes);
+        }
+
+        // 3. Forward to Upstream (DoH / DoQ / UDP)
+        let upstream = self.upstream.load_full();
+        match upstream.resolve(packet).await {
+            Ok((resp_bytes, upstream_name)) => {
+                let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+                // Extract minimum TTL from answer records for caching
+                if let Ok(parsed_resp) = Message::from_vec(&resp_bytes) {
+                    if parsed_resp.response_code() == ResponseCode::NoError {
+                        let min_ttl = parsed_resp
+                            .answers()
+                            .iter()
+                            .map(|r| r.ttl())
+                            .min()
+                            .unwrap_or(60);
+                        self.cache
+                            .insert(cache_key, resp_bytes.clone(), min_ttl)
+                            .await;
+                    }
+                }
+
+                let status = if would_block && is_bypassed {
+                    QueryStatus::Bypassed
+                } else {
+                    QueryStatus::Forwarded
+                };
+
+                debug!(
+                    "{:?} {} ({}) via {} in {:.2}ms",
+                    status, domain, qtype_str, upstream_name, latency_ms
+                );
+
+                let _ = self.event_tx.send(QueryEvent {
+                    timestamp: Utc::now(),
+                    client_ip,
+                    client_mac,
+                    domain,
+                    query_type: qtype_str,
+                    status,
+                    upstream: Some(upstream_name),
+                    latency_ms,
+                });
+
+                Some(resp_bytes)
+            }
+            Err(e) => {
+                let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+                warn!("Upstream resolution failed for {}: {}", domain, e);
+
+                let _ = self.event_tx.send(QueryEvent {
+                    timestamp: Utc::now(),
+                    client_ip,
+                    client_mac,
+                    domain,
+                    query_type: qtype_str,
+                    status: QueryStatus::Error,
+                    upstream: None,
+                    latency_ms,
+                });
+
+                let mut servfail = Message::new();
+                servfail
+                    .set_id(request.id())
+                    .set_message_type(MessageType::Response)
+                    .set_op_code(request.op_code())
+                    .set_recursion_desired(request.recursion_desired())
+                    .set_recursion_available(true)
+                    .set_response_code(ResponseCode::ServFail);
+                for q in request.queries() {
+                    servfail.add_query(q.clone());
+                }
+                servfail.to_vec().ok()
+            }
+        }
+    }
+}
+
+fn build_blocked_response(
+    request: &Message,
+    qname: hickory_proto::rr::Name,
+    qtype: RecordType,
+) -> Message {
+    let mut response = Message::new();
+    response
+        .set_id(request.id())
+        .set_message_type(MessageType::Response)
+        .set_op_code(request.op_code())
+        .set_recursion_desired(request.recursion_desired())
+        .set_recursion_available(true);
+
+    for q in request.queries() {
+        response.add_query(q.clone());
+    }
+
+    match qtype {
+        RecordType::A => {
+            response.set_response_code(ResponseCode::NoError);
+            response.add_answer(Record::from_rdata(
+                qname,
+                60,
+                RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::UNSPECIFIED)),
+            ));
+        }
+        RecordType::AAAA => {
+            response.set_response_code(ResponseCode::NoError);
+            response.add_answer(Record::from_rdata(
+                qname,
+                60,
+                RData::AAAA(hickory_proto::rr::rdata::AAAA(Ipv6Addr::UNSPECIFIED)),
+            ));
+        }
+        _ => {
+            response.set_response_code(ResponseCode::NXDomain);
+        }
+    }
+
+    response
+}
+
+fn build_local_response(
+    request: &Message,
+    qname: hickory_proto::rr::Name,
+    ip: IpAddr,
+    ttl: u32,
+) -> Message {
+    let mut response = Message::new();
+    response
+        .set_id(request.id())
+        .set_message_type(MessageType::Response)
+        .set_op_code(request.op_code())
+        .set_recursion_desired(request.recursion_desired())
+        .set_recursion_available(true)
+        .set_response_code(ResponseCode::NoError);
+
+    for q in request.queries() {
+        response.add_query(q.clone());
+    }
+
+    match ip {
+        IpAddr::V4(v4) => {
+            response.add_answer(Record::from_rdata(
+                qname,
+                ttl,
+                RData::A(hickory_proto::rr::rdata::A(v4)),
+            ));
+        }
+        IpAddr::V6(v6) => {
+            response.add_answer(Record::from_rdata(
+                qname,
+                ttl,
+                RData::AAAA(hickory_proto::rr::rdata::AAAA(v6)),
+            ));
+        }
+    }
+
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_dns::LocalDnsRecord;
+    use hickory_proto::op::{OpCode, Query};
+    use hickory_proto::rr::Name;
+
+    fn build_query_packet(domain: &str, qtype: RecordType, id: u16) -> Vec<u8> {
+        let mut msg = Message::new();
+        msg.set_id(id)
+            .set_message_type(MessageType::Query)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .add_query(Query::query(Name::from_ascii(domain).unwrap(), qtype));
+        msg.to_vec().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_local_dns_takes_priority_over_blocklist() {
+        let filter = FilterEngine::new();
+        filter.add_blocked("nas.local");
+
+        let upstream = Arc::new(UpstreamResolver::new(&["127.0.0.1:9".to_string()]).unwrap());
+        let bypass = BypassManager::new();
+        let arp = ArpTable::new();
+        let local_dns = LocalDnsStore::new();
+        local_dns.replace_all(&[LocalDnsRecord {
+            id: 1,
+            domain: "nas.local".to_string(),
+            record_type: "A".to_string(),
+            value: "192.168.10.20".to_string(),
+            ttl: 420,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        }]);
+
+        let (server, mut rx) = DnsServer::new(filter, upstream, bypass, arp, local_dns, 100);
+        let pkt = build_query_packet("nas.local.", RecordType::A, 0x1234);
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+
+        let resp_bytes = server.handle_packet(&pkt, peer).await.unwrap();
+        let resp = Message::from_vec(&resp_bytes).unwrap();
+        assert_eq!(resp.id(), 0x1234);
+        assert_eq!(resp.response_code(), ResponseCode::NoError);
+        assert_eq!(resp.answers().len(), 1);
+        assert_eq!(resp.answers()[0].ttl(), 420);
+        assert_eq!(
+            resp.answers()[0].data().unwrap().to_string(),
+            "192.168.10.20"
+        );
+
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.status, QueryStatus::Local);
+        assert_eq!(ev.upstream.as_deref(), Some("local-dns"));
+    }
+
+    #[tokio::test]
+    async fn test_hot_swap_upstreams() {
+        let filter = FilterEngine::new();
+        let upstream = Arc::new(UpstreamResolver::new(&["udp://1.1.1.1:53".to_string()]).unwrap());
+        let bypass = BypassManager::new();
+        let arp = ArpTable::new();
+        let local_dns = LocalDnsStore::new();
+
+        let (server, _rx) = DnsServer::new(filter, upstream, bypass, arp, local_dns, 100);
+        assert_eq!(
+            server.current_upstreams(),
+            vec!["udp://1.1.1.1:53".to_string()]
+        );
+
+        let next =
+            Arc::new(UpstreamResolver::new(&["https://doh.dns.sb/dns-query".to_string()]).unwrap());
+        server.replace_upstream(next);
+        assert_eq!(
+            server.current_upstreams(),
+            vec!["https://doh.dns.sb/dns-query".to_string()]
+        );
+    }
+}

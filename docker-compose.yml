@@ -1,0 +1,35 @@
+services:
+  dns-blocker:
+    build: .
+    container_name: dns-blocker
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    environment:
+      - DNS_PORT=53
+      - WEB_PORT=8080
+      - DNS_DB_PATH=/data/dns_blocker.db
+      - DNS_UPSTREAMS=https://doh.dns.sb/dns-query,udp://185.222.222.222:53
+      # Optional: Setzt oder überschreibt beim Start das Admin-Passwort
+      # - DNS_ADMIN_PASSWORD=sicheres-passwort
+    # --------------------------------------------------------------------------
+    # Netzwerk-Modus:
+    #
+    # 1. Linux / Raspberry Pi (PRODUKTIV EMPFOHLEN):
+    #    Verwende `network_mode: host`, damit dns-blocker echte LAN-Client-IPs
+    #    und MAC-Adressen über `/proc/net/arp` für IP+MAC-Ausnahmen erkennt.
+    #    Wichtig: Entferne oder kommentiere in diesem Fall den Abschnitt `ports:`
+    #    aus (Docker Compose erlaubt nicht beide Optionen gleichzeitig) und
+    #    deaktiviere ggf. einen lokalen Port-53-Stub (z. B. systemd-resolved).
+    #
+    # network_mode: host
+    #
+    # 2. macOS / Windows Docker Desktop (Standard für lokale Tests):
+    #    Docker Desktop leitet Host-Netzwerk nicht direkt an das physische LAN
+    #    weiter, daher werden die Ports explizit gemappt. Hinweis: Im Bridge-
+    #    Modus erscheinen Anfragen ggf. mit der Docker-Gateway-IP (ohne ARP-MAC).
+    # --------------------------------------------------------------------------
+    ports:
+      - "53:53/udp"
+      - "53:53/tcp"
+      - "8080:8080/tcp"

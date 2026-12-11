@@ -1,0 +1,1198 @@
+use anyhow::Result;
+use chrono::{DateTime, Duration, Utc};
+use dns_blocker_core::bypass::ClientBypass;
+use dns_blocker_core::local_dns::LocalDnsRecord;
+use dns_blocker_core::server::{QueryEvent, QueryStatus};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tracing::{error, info};
+
+pub const HAGEZI_PRO_PLUS_URL: &str =
+    "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.plus.txt";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredQuery {
+    pub id: i64,
+    pub timestamp: String,
+    pub client_ip: String,
+    pub client_mac: Option<String>,
+    pub domain: String,
+    pub query_type: String,
+    pub status: String,
+    pub upstream: Option<String>,
+    pub latency_ms: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainCount {
+    pub domain: String,
+    pub count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClientCount {
+    pub client_ip: String,
+    pub count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TimelineBucket {
+    pub hour: String,
+    pub total: i64,
+    pub blocked: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StatsSnapshot {
+    pub total_queries: i64,
+    pub blocked_queries: i64,
+    pub bypassed_queries: i64,
+    pub cached_queries: i64,
+    pub forwarded_queries: i64,
+    pub local_queries: i64,
+    pub error_queries: i64,
+    pub block_rate: f64,
+    pub avg_latency_ms: f64,
+    pub top_blocked: Vec<DomainCount>,
+    pub top_allowed: Vec<DomainCount>,
+    pub top_clients: Vec<ClientCount>,
+    pub timeline: Vec<TimelineBucket>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustomRule {
+    pub id: i64,
+    pub domain: String,
+    pub rule_type: String, // "block" or "allow"
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlocklistRecord {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub rule_count: i64,
+    pub last_updated: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BypassRequest {
+    pub id: i64,
+    pub client_ip: String,
+    pub client_mac: Option<String>,
+    pub device_name: Option<String>,
+    pub reason: Option<String>,
+    pub duration_minutes: i64,
+    pub status: String,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+    pub admin_note: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let conn = Connection::open(path)?;
+
+        // High-concurrency SQLite settings
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS query_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                client_ip TEXT NOT NULL,
+                client_mac TEXT,
+                domain TEXT NOT NULL,
+                query_type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                upstream TEXT,
+                latency_ms REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_query_logs_ts ON query_logs(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_query_logs_status ON query_logs(status);
+            CREATE INDEX IF NOT EXISTS idx_query_logs_domain ON query_logs(domain);
+
+            CREATE TABLE IF NOT EXISTS custom_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                domain TEXT NOT NULL UNIQUE,
+                rule_type TEXT NOT NULL CHECK(rule_type IN ('block', 'allow')),
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS blocklists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                rule_count INTEGER NOT NULL DEFAULT 0,
+                last_updated TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS admin_sessions (
+                token TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS client_bypasses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_ip TEXT,
+                client_mac TEXT,
+                device_name TEXT,
+                reason TEXT,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                revoked INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS bypass_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_ip TEXT NOT NULL,
+                client_mac TEXT,
+                device_name TEXT,
+                reason TEXT,
+                duration_minutes INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected')) DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                decided_at TEXT,
+                admin_note TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS local_dns_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                domain TEXT NOT NULL,
+                record_type TEXT NOT NULL CHECK(record_type IN ('A', 'AAAA')),
+                value TEXT NOT NULL,
+                ttl INTEGER NOT NULL DEFAULT 300,
+                created_at TEXT NOT NULL,
+                UNIQUE(domain, record_type)
+            );
+            ",
+        )?;
+
+        // Safe migration for existing databases lacking client_mac in query_logs
+        let mut has_client_mac = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(query_logs)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in cols.flatten() {
+                if col == "client_mac" {
+                    has_client_mac = true;
+                    break;
+                }
+            }
+        }
+        if !has_client_mac {
+            conn.execute("ALTER TABLE query_logs ADD COLUMN client_mac TEXT", [])?;
+            info!("Migrated query_logs table to include client_mac");
+        }
+
+        // Remove legacy default blocklists if present (while preserving custom user-added URLs)
+        conn.execute(
+            "DELETE FROM blocklists WHERE url IN (?1, ?2, ?3)",
+            params![
+                "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+                "https://adaway.org/hosts.txt",
+                "https://small.oisd.nl/domainswild2",
+            ],
+        )?;
+
+        // Seed default blocklist with ONLY HaGeZi Multi PRO++ (Standard) enabled
+        let list_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM blocklists", [], |r| r.get(0))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO blocklists (name, url, enabled) VALUES (?1, ?2, ?3)",
+            params!["HaGeZi Multi PRO++ (Standard)", HAGEZI_PRO_PLUS_URL, 1],
+        )?;
+        if list_count == 0 {
+            info!("Seeded default blocklist into SQLite (HaGeZi Multi PRO++ enabled)");
+        }
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn insert_queries(&self, events: &[QueryEvent]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO query_logs (timestamp, client_ip, client_mac, domain, query_type, status, upstream, latency_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for ev in events {
+                let status_str = match ev.status {
+                    QueryStatus::Blocked => "blocked",
+                    QueryStatus::Bypassed => "bypassed",
+                    QueryStatus::Cached => "cached",
+                    QueryStatus::Forwarded => "forwarded",
+                    QueryStatus::Local => "local",
+                    QueryStatus::Error => "error",
+                };
+                stmt.execute(params![
+                    ev.timestamp.to_rfc3339(),
+                    ev.client_ip,
+                    ev.client_mac,
+                    ev.domain,
+                    ev.query_type,
+                    status_str,
+                    ev.upstream,
+                    ev.latency_ms,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_stats(&self) -> Result<StatsSnapshot> {
+        let conn = self.conn.lock().unwrap();
+
+        let (total, blocked, bypassed, cached, forwarded, local, error, avg_latency): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            f64,
+        ) = conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'bypassed' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'cached' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'forwarded' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'local' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0),
+                COALESCE(AVG(latency_ms), 0.0)
+             FROM query_logs",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )?;
+
+        let block_rate = if total > 0 {
+            (blocked as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        let mut top_blocked = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT domain, COUNT(*) as c FROM query_logs
+                 WHERE status = 'blocked'
+                 GROUP BY domain ORDER BY c DESC LIMIT 10",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(DomainCount {
+                    domain: r.get(0)?,
+                    count: r.get(1)?,
+                })
+            })?;
+            for r in rows.flatten() {
+                top_blocked.push(r);
+            }
+        }
+
+        let mut top_allowed = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT domain, COUNT(*) as c FROM query_logs
+                 WHERE status IN ('cached', 'forwarded', 'bypassed')
+                 GROUP BY domain ORDER BY c DESC LIMIT 10",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(DomainCount {
+                    domain: r.get(0)?,
+                    count: r.get(1)?,
+                })
+            })?;
+            for r in rows.flatten() {
+                top_allowed.push(r);
+            }
+        }
+
+        let mut top_clients = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT client_ip, COUNT(*) as c FROM query_logs
+                 GROUP BY client_ip ORDER BY c DESC LIMIT 10",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ClientCount {
+                    client_ip: r.get(0)?,
+                    count: r.get(1)?,
+                })
+            })?;
+            for r in rows.flatten() {
+                top_clients.push(r);
+            }
+        }
+
+        // Build complete 24-hour timeline so empty hours appear cleanly
+        let now = Utc::now();
+        let cutoff = (now - Duration::hours(24)).to_rfc3339();
+        let mut bucket_map: HashMap<String, (i64, i64)> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT
+                    substr(timestamp, 1, 13) || ':00' as hour_bucket,
+                    COUNT(*) as total,
+                    SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) as blocked
+                 FROM query_logs
+                 WHERE timestamp >= ?1
+                 GROUP BY hour_bucket",
+            )?;
+            let rows = stmt.query_map(params![cutoff], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for r in rows.flatten() {
+                bucket_map.insert(r.0, (r.1, r.2));
+            }
+        }
+
+        let mut timeline = Vec::with_capacity(24);
+        for offset in 0..24 {
+            let hour_key = (now - Duration::hours(23 - offset))
+                .format("%Y-%m-%dT%H:00")
+                .to_string();
+            let (h_total, h_blocked) = bucket_map.get(&hour_key).copied().unwrap_or((0, 0));
+            timeline.push(TimelineBucket {
+                hour: hour_key,
+                total: h_total,
+                blocked: h_blocked,
+            });
+        }
+
+        Ok(StatsSnapshot {
+            total_queries: total,
+            blocked_queries: blocked,
+            bypassed_queries: bypassed,
+            cached_queries: cached,
+            forwarded_queries: forwarded,
+            local_queries: local,
+            error_queries: error,
+            block_rate,
+            avg_latency_ms: avg_latency,
+            top_blocked,
+            top_allowed,
+            top_clients,
+            timeline,
+        })
+    }
+
+    pub fn get_queries(
+        &self,
+        limit: usize,
+        search: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<StoredQuery>> {
+        let conn = self.conn.lock().unwrap();
+        let search_pattern = search
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("%{}%", s.trim().to_ascii_lowercase()));
+        let status_filter = status.filter(|s| !s.trim().is_empty() && *s != "all");
+
+        let mut sql = String::from(
+            "SELECT id, timestamp, client_ip, client_mac, domain, query_type, status, upstream, latency_ms
+             FROM query_logs WHERE 1=1",
+        );
+
+        let mut bind_vals: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(pat) = search_pattern {
+            sql.push_str(
+                " AND (LOWER(domain) LIKE ? OR client_ip LIKE ? OR LOWER(COALESCE(client_mac, '')) LIKE ?)",
+            );
+            bind_vals.push(Box::new(pat.clone()));
+            bind_vals.push(Box::new(pat.clone()));
+            bind_vals.push(Box::new(pat));
+        }
+        if let Some(st) = status_filter {
+            sql.push_str(" AND status = ?");
+            bind_vals.push(Box::new(st.to_string()));
+        }
+        sql.push_str(" ORDER BY id DESC LIMIT ?");
+        bind_vals.push(Box::new(limit.min(500) as i64));
+
+        let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals.iter().map(|b| b.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_refs.as_slice(), |r| {
+            Ok(StoredQuery {
+                id: r.get(0)?,
+                timestamp: r.get(1)?,
+                client_ip: r.get(2)?,
+                client_mac: r.get(3)?,
+                domain: r.get(4)?,
+                query_type: r.get(5)?,
+                status: r.get(6)?,
+                upstream: r.get(7)?,
+                latency_ms: r.get(8)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_rules(&self) -> Result<Vec<CustomRule>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, domain, rule_type, created_at FROM custom_rules ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CustomRule {
+                id: r.get(0)?,
+                domain: r.get(1)?,
+                rule_type: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_rule(&self, domain: &str, rule_type: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        conn.execute(
+            "INSERT INTO custom_rules (domain, rule_type, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(domain) DO UPDATE SET rule_type = excluded.rule_type, created_at = excluded.created_at",
+            params![clean, rule_type, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_rule(&self, domain: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        conn.execute("DELETE FROM custom_rules WHERE domain = ?1", params![clean])?;
+        Ok(())
+    }
+
+    pub fn list_blocklists(&self) -> Result<Vec<BlocklistRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, url, enabled, rule_count, last_updated FROM blocklists ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let enabled_int: i64 = r.get(3)?;
+            Ok(BlocklistRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                url: r.get(2)?,
+                enabled: enabled_int != 0,
+                rule_count: r.get(4)?,
+                last_updated: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_blocklist(&self, name: &str, url: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO blocklists (name, url, enabled) VALUES (?1, ?2, 1)",
+            params![name.trim(), url.trim()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_blocklist_count(&self, id: i64, count: usize) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE blocklists SET rule_count = ?1, last_updated = ?2 WHERE id = ?3",
+            params![count as i64, Utc::now().to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_blocklist(&self, id: i64, enabled: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE blocklists SET enabled = ?1 WHERE id = ?2",
+            params![if enabled { 1 } else { 0 }, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_blocklist(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM blocklists WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- Settings & Admin Auth Sessions ---
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let val = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_upstreams_setting(&self) -> Result<Option<Vec<String>>> {
+        match self.get_setting("upstreams_json")? {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_upstreams_setting(&self, upstreams: &[String]) -> Result<()> {
+        let json = serde_json::to_string(upstreams)?;
+        self.set_setting("upstreams_json", &json)
+    }
+
+    pub fn create_session(&self, token: &str, ttl_hours: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let expires = now + Duration::hours(ttl_hours);
+        conn.execute(
+            "INSERT INTO admin_sessions (token, created_at, expires_at) VALUES (?1, ?2, ?3)",
+            params![token, now.to_rfc3339(), expires.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn validate_session(&self, token: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let expires_str: Option<String> = conn
+            .query_row(
+                "SELECT expires_at FROM admin_sessions WHERE token = ?1",
+                params![token],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let Some(exp_s) = expires_str else {
+            return Ok(false);
+        };
+        let Ok(exp) = DateTime::parse_from_rfc3339(&exp_s) else {
+            return Ok(false);
+        };
+        if exp.with_timezone(&Utc) > Utc::now() {
+            Ok(true)
+        } else {
+            let _ = conn.execute(
+                "DELETE FROM admin_sessions WHERE token = ?1",
+                params![token],
+            );
+            Ok(false)
+        }
+    }
+
+    pub fn delete_session(&self, token: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM admin_sessions WHERE token = ?1",
+            params![token],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_expired_sessions(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM admin_sessions WHERE expires_at <= ?1",
+            params![Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Log out every admin session (used after an explicit password reset).
+    pub fn delete_all_sessions(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM admin_sessions", [])?)
+    }
+
+    // --- Client Bypasses ---
+
+    pub fn list_active_bypasses(&self) -> Result<Vec<ClientBypass>> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let mut stmt = conn.prepare(
+            "SELECT id, client_ip, client_mac, device_name, reason, created_by, created_at, expires_at
+             FROM client_bypasses
+             WHERE revoked = 0
+             ORDER BY id DESC",
+        )?;
+
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            let created_at = DateTime::parse_from_rfc3339(&row.6)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(now);
+            let expires_at = row
+                .7
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+
+            if expires_at.map(|e| e > now).unwrap_or(true) {
+                out.push(ClientBypass {
+                    id: row.0,
+                    client_ip: row.1,
+                    client_mac: row.2,
+                    device_name: row.3,
+                    reason: row.4,
+                    created_by: row.5,
+                    created_at,
+                    expires_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn create_bypass(
+        &self,
+        client_ip: Option<&str>,
+        client_mac: Option<&str>,
+        device_name: Option<&str>,
+        reason: Option<&str>,
+        created_by: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ClientBypass> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let exp_str = expires_at.map(|dt| dt.to_rfc3339());
+        conn.execute(
+            "INSERT INTO client_bypasses (client_ip, client_mac, device_name, reason, created_by, created_at, expires_at, revoked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            params![
+                client_ip,
+                client_mac,
+                device_name,
+                reason,
+                created_by,
+                now.to_rfc3339(),
+                exp_str,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(ClientBypass {
+            id,
+            client_ip: client_ip.map(str::to_string),
+            client_mac: client_mac.map(str::to_string),
+            device_name: device_name.map(str::to_string),
+            reason: reason.map(str::to_string),
+            created_by: created_by.to_string(),
+            created_at: now,
+            expires_at,
+        })
+    }
+
+    pub fn revoke_bypass(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE client_bypasses SET revoked = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    // --- Bypass Requests ---
+
+    pub fn create_bypass_request(
+        &self,
+        client_ip: &str,
+        client_mac: Option<&str>,
+        device_name: Option<&str>,
+        reason: Option<&str>,
+        duration_minutes: i64,
+    ) -> Result<BypassRequest> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO bypass_requests (client_ip, client_mac, device_name, reason, duration_minutes, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+            params![client_ip, client_mac, device_name, reason, duration_minutes, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(BypassRequest {
+            id,
+            client_ip: client_ip.to_string(),
+            client_mac: client_mac.map(str::to_string),
+            device_name: device_name.map(str::to_string),
+            reason: reason.map(str::to_string),
+            duration_minutes,
+            status: "pending".to_string(),
+            created_at: now,
+            decided_at: None,
+            admin_note: None,
+        })
+    }
+
+    pub fn count_pending_requests_for_ip(&self, client_ip: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM bypass_requests WHERE client_ip = ?1 AND status = 'pending'",
+            params![client_ip],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn count_pending_requests(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM bypass_requests WHERE status = 'pending'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn list_bypass_requests_for_client(
+        &self,
+        client_ip: &str,
+        client_mac: Option<&str>,
+    ) -> Result<Vec<BypassRequest>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note
+             FROM bypass_requests
+             WHERE client_ip = ?1 OR (?2 IS NOT NULL AND client_mac = ?2)
+             ORDER BY id DESC LIMIT 20",
+        )?;
+        let rows = stmt.query_map(params![client_ip, client_mac], map_bypass_request)?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_bypass_requests(&self) -> Result<Vec<BypassRequest>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note
+             FROM bypass_requests
+             ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, id DESC
+             LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], map_bypass_request)?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    pub fn get_bypass_request(&self, id: i64) -> Result<Option<BypassRequest>> {
+        let conn = self.conn.lock().unwrap();
+        let req = conn
+            .query_row(
+                "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note
+                 FROM bypass_requests WHERE id = ?1",
+                params![id],
+                map_bypass_request,
+            )
+            .optional()?;
+        Ok(req)
+    }
+
+    pub fn decide_bypass_request(
+        &self,
+        id: i64,
+        status: &str,
+        admin_note: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE bypass_requests SET status = ?1, decided_at = ?2, admin_note = ?3 WHERE id = ?4",
+            params![status, Utc::now().to_rfc3339(), admin_note, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_recent_clients(&self) -> Result<Vec<(String, Option<String>, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT client_ip, MAX(client_mac) as mac, COUNT(*) as cnt
+             FROM query_logs
+             GROUP BY client_ip
+             ORDER BY cnt DESC
+             LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    // --- Local DNS Records ---
+
+    pub fn list_local_dns(&self) -> Result<Vec<LocalDnsRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, domain, record_type, value, ttl, created_at
+             FROM local_dns_records
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], map_local_dns_record)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_local_dns(
+        &self,
+        domain: &str,
+        record_type: &str,
+        value: &str,
+        ttl: u32,
+    ) -> Result<LocalDnsRecord> {
+        let conn = self.conn.lock().unwrap();
+        let clean_domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let clean_type = record_type.trim().to_ascii_uppercase();
+        let clean_value = value.trim().to_string();
+        let clean_ttl = ttl.clamp(10, 86400);
+        let now = Utc::now().to_rfc3339();
+
+        conn.execute(
+            "INSERT INTO local_dns_records (domain, record_type, value, ttl, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(domain, record_type) DO UPDATE SET
+                 value = excluded.value,
+                 ttl = excluded.ttl,
+                 created_at = excluded.created_at",
+            params![clean_domain, clean_type, clean_value, clean_ttl as i64, now],
+        )?;
+
+        let record = conn.query_row(
+            "SELECT id, domain, record_type, value, ttl, created_at
+             FROM local_dns_records
+             WHERE domain = ?1 AND record_type = ?2",
+            params![clean_domain, clean_type],
+            map_local_dns_record,
+        )?;
+        Ok(record)
+    }
+
+    pub fn delete_local_dns(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM local_dns_records WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn prune_old_queries(&self, days: i64) -> Result<usize> {
+        let cutoff = (Utc::now() - Duration::days(days.max(0))).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute(
+            "DELETE FROM query_logs WHERE timestamp < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Spawn a background worker that batches QueryEvents into SQLite so DNS never blocks.
+    pub fn spawn_logger(
+        self,
+        mut rx: tokio::sync::broadcast::Receiver<QueryEvent>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut buffer: Vec<QueryEvent> = Vec::with_capacity(64);
+            let mut flush_interval = tokio::time::interval(std::time::Duration::from_millis(500));
+
+            loop {
+                tokio::select! {
+                    res = rx.recv() => {
+                        match res {
+                            Ok(ev) => {
+                                buffer.push(ev);
+                                if buffer.len() >= 64 {
+                                    if let Err(e) = self.insert_queries(&buffer) {
+                                        error!("Failed to batch insert queries: {}", e);
+                                    }
+                                    buffer.clear();
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                error!("Query logger lagged by {} events", n);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    _ = flush_interval.tick() => {
+                        if !buffer.is_empty() {
+                            if let Err(e) = self.insert_queries(&buffer) {
+                                error!("Failed to flush queries: {}", e);
+                            }
+                            buffer.clear();
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn map_bypass_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<BypassRequest> {
+    Ok(BypassRequest {
+        id: r.get(0)?,
+        client_ip: r.get(1)?,
+        client_mac: r.get(2)?,
+        device_name: r.get(3)?,
+        reason: r.get(4)?,
+        duration_minutes: r.get(5)?,
+        status: r.get(6)?,
+        created_at: r.get(7)?,
+        decided_at: r.get(8)?,
+        admin_note: r.get(9)?,
+    })
+}
+
+fn map_local_dns_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalDnsRecord> {
+    let ttl_raw: i64 = r.get(4)?;
+    Ok(LocalDnsRecord {
+        id: r.get(0)?,
+        domain: r.get(1)?,
+        record_type: r.get(2)?,
+        value: r.get(3)?,
+        ttl: ttl_raw.clamp(10, 86400) as u32,
+        created_at: r.get(5)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_db_path(label: &str) -> std::path::PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "dns_blocker_db_{}_{}_{}.db",
+            label,
+            std::process::id(),
+            n
+        ))
+    }
+
+    fn cleanup_db_files(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn test_fresh_blocklist_seed_only_hagezi() {
+        let db = Database::open(":memory:").unwrap();
+        let lists = db.list_blocklists().unwrap();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].name, "HaGeZi Multi PRO++ (Standard)");
+        assert_eq!(lists[0].url, HAGEZI_PRO_PLUS_URL);
+        assert!(lists[0].enabled);
+    }
+
+    #[test]
+    fn test_existing_db_removes_legacy_blocklists_preserves_custom() {
+        let path = temp_db_path("legacy_cleanup");
+        cleanup_db_files(&path);
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE blocklists (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL UNIQUE,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    rule_count INTEGER NOT NULL DEFAULT 0,
+                    last_updated TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocklists (name, url, enabled) VALUES (?1, ?2, ?3)",
+                params![
+                    "StevenBlack",
+                    "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+                    1
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocklists (name, url, enabled) VALUES (?1, ?2, ?3)",
+                params!["AdAway", "https://adaway.org/hosts.txt", 0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocklists (name, url, enabled) VALUES (?1, ?2, ?3)",
+                params!["OISD", "https://small.oisd.nl/domainswild2", 0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocklists (name, url, enabled) VALUES (?1, ?2, ?3)",
+                params!["Custom List", "https://example.com/custom.txt", 1],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        let lists = db.list_blocklists().unwrap();
+        let urls: Vec<&str> = lists.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(lists.len(), 2);
+        assert!(urls.contains(&"https://example.com/custom.txt"));
+        assert!(urls.contains(&HAGEZI_PRO_PLUS_URL));
+
+        drop(db);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn test_local_dns_crud_and_stats_and_prune() {
+        let db = Database::open(":memory:").unwrap();
+
+        let created = db
+            .upsert_local_dns("NAS.local.", "a", "192.168.1.10", 5)
+            .unwrap();
+        assert_eq!(created.domain, "nas.local");
+        assert_eq!(created.record_type, "A");
+        assert_eq!(created.ttl, 10); // clamped lower bound
+
+        let updated = db
+            .upsert_local_dns("nas.local", "A", "192.168.1.20", 100_000)
+            .unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.value, "192.168.1.20");
+        assert_eq!(updated.ttl, 86400); // clamped upper bound
+
+        let list = db.list_local_dns().unwrap();
+        assert_eq!(list.len(), 1);
+
+        db.delete_local_dns(created.id).unwrap();
+        assert!(db.list_local_dns().unwrap().is_empty());
+
+        let old_ts = Utc::now() - Duration::days(35);
+        let new_ts = Utc::now();
+        db.insert_queries(&[
+            QueryEvent {
+                timestamp: old_ts,
+                client_ip: "127.0.0.1".into(),
+                client_mac: None,
+                domain: "nas.local".into(),
+                query_type: "A".into(),
+                status: QueryStatus::Local,
+                upstream: Some("local-dns".into()),
+                latency_ms: 0.2,
+            },
+            QueryEvent {
+                timestamp: new_ts,
+                client_ip: "127.0.0.1".into(),
+                client_mac: None,
+                domain: "fail.example".into(),
+                query_type: "A".into(),
+                status: QueryStatus::Error,
+                upstream: None,
+                latency_ms: 5.0,
+            },
+        ])
+        .unwrap();
+
+        let stats = db.get_stats().unwrap();
+        assert_eq!(stats.total_queries, 2);
+        assert_eq!(stats.local_queries, 1);
+        assert_eq!(stats.error_queries, 1);
+
+        let pruned = db.prune_old_queries(30).unwrap();
+        assert_eq!(pruned, 1);
+        let stats_after = db.get_stats().unwrap();
+        assert_eq!(stats_after.total_queries, 1);
+        assert_eq!(stats_after.local_queries, 0);
+        assert_eq!(stats_after.error_queries, 1);
+    }
+}

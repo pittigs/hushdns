@@ -1,0 +1,1612 @@
+use crate::auth::{
+    build_session_cookie, extract_session_token, generate_session_token, hash_password,
+    verify_password, LoginThrottle, SetupToken,
+};
+use crate::db::{BlocklistRecord, BypassRequest, CustomRule, Database, StatsSnapshot, StoredQuery};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use dns_blocker_core::arp::{normalize_mac, ArpTable};
+use dns_blocker_core::bypass::{BypassManager, ClientBypass};
+use dns_blocker_core::filter::FilterEngine;
+use dns_blocker_core::local_dns::{LocalDnsRecord, LocalDnsStore};
+use dns_blocker_core::server::DnsServer;
+use dns_blocker_core::upstream::{test_upstream, UpstreamProtocol, UpstreamResolver};
+use rust_embed::RustEmbed;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use tracing::{error, info, warn};
+
+/// Map an internal failure to HTTP 500 while logging the cause, so database and
+/// filesystem errors are no longer silently discarded.
+fn internal<E: std::fmt::Display>(err: E) -> StatusCode {
+    error!("internal error: {err}");
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
+#[derive(RustEmbed)]
+#[folder = "../../frontend/dist"]
+struct FrontendAssets;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Database,
+    pub filter: Arc<FilterEngine>,
+    pub dns_server: Arc<DnsServer>,
+    pub bypass: Arc<BypassManager>,
+    pub arp: Arc<ArpTable>,
+    pub local_dns: Arc<LocalDnsStore>,
+    pub login_throttle: Arc<LoginThrottle>,
+    /// One-time first-run setup token; `None` inside once a password exists.
+    pub setup_token: Arc<SetupToken>,
+}
+
+#[derive(Serialize)]
+struct DashboardStatsResponse {
+    #[serde(flatten)]
+    stats: StatsSnapshot,
+    blocked_rules_count: usize,
+    allowed_rules_count: usize,
+    cache_entries: u64,
+    blocking_paused: bool,
+    upstreams: Vec<String>,
+    pending_requests_count: i64,
+    active_bypasses_count: usize,
+}
+
+#[derive(Serialize)]
+struct AuthStatusResponse {
+    configured: bool,
+    authenticated: bool,
+}
+
+#[derive(Deserialize)]
+struct AuthPasswordPayload {
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct AuthSetupPayload {
+    password: String,
+    /// One-time token printed to the server log on first start.
+    #[serde(default)]
+    setup_token: String,
+}
+
+#[derive(Serialize)]
+struct PublicMeResponse {
+    client_ip: String,
+    client_mac: Option<String>,
+    global_paused: bool,
+    active_bypass: Option<ClientBypass>,
+    recent_requests: Vec<BypassRequest>,
+}
+
+#[derive(Deserialize)]
+struct CreateBypassRequestPayload {
+    duration_minutes: i64,
+    reason: Option<String>,
+    device_name: Option<String>,
+    client_mac: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApproveBypassPayload {
+    duration_minutes: Option<i64>,
+    admin_note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RejectBypassPayload {
+    admin_note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateAdminBypassPayload {
+    client_ip: Option<String>,
+    client_mac: Option<String>,
+    device_name: Option<String>,
+    reason: Option<String>,
+    duration_minutes: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct KnownClient {
+    client_ip: String,
+    client_mac: Option<String>,
+    query_count: i64,
+    active_bypass: Option<ClientBypass>,
+}
+
+#[derive(Deserialize)]
+struct QueryParams {
+    limit: Option<usize>,
+    search: Option<String>,
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WsQueryParams {
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RulePayload {
+    domain: String,
+    rule_type: String, // "block" or "allow"
+}
+
+#[derive(Deserialize)]
+struct PausePayload {
+    paused: bool,
+}
+
+#[derive(Deserialize)]
+struct AddListPayload {
+    name: String,
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct ToggleListPayload {
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+struct ActionResult {
+    ok: bool,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct UpsertLocalDnsPayload {
+    domain: String,
+    record_type: String,
+    value: String,
+    ttl: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct UpstreamsResponse {
+    upstreams: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateUpstreamsPayload {
+    upstreams: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct UpdateUpstreamsResponse {
+    ok: bool,
+    upstreams: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct TestUpstreamPayload {
+    upstream: String,
+}
+
+#[derive(Serialize)]
+struct TestUpstreamResponse {
+    ok: bool,
+    upstream: String,
+    latency_ms: f64,
+    answers: Vec<String>,
+    error: Option<String>,
+}
+
+// No CORS layer on purpose: the SPA is served same-origin (and Vite proxies /api
+// in dev), so cross-origin browser access is never needed. A permissive CORS
+// policy would let any website read unauthenticated /api/public/me from a LAN
+// user's browser.
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        // Auth routes
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        // Public user portal routes
+        .route("/api/public/me", get(public_me))
+        .route("/api/public/bypass-requests", post(create_bypass_request))
+        // Protected admin routes
+        .route("/api/stats", get(get_stats))
+        .route("/api/pause", post(set_pause))
+        .route("/api/queries", get(get_queries))
+        .route("/api/rules", get(get_rules).post(add_rule))
+        .route("/api/rules/:domain", delete(delete_rule))
+        .route("/api/lists", get(get_lists).post(add_list))
+        .route("/api/lists/refresh", post(refresh_lists))
+        .route("/api/lists/:id/toggle", post(toggle_list))
+        .route("/api/lists/:id", delete(delete_list))
+        .route("/api/admin/clients", get(admin_clients))
+        .route(
+            "/api/admin/bypass-requests",
+            get(admin_list_bypass_requests),
+        )
+        .route(
+            "/api/admin/bypass-requests/:id/approve",
+            post(admin_approve_bypass_request),
+        )
+        .route(
+            "/api/admin/bypass-requests/:id/reject",
+            post(admin_reject_bypass_request),
+        )
+        .route(
+            "/api/admin/bypasses",
+            get(admin_list_bypasses).post(admin_create_bypass),
+        )
+        .route("/api/admin/bypasses/:id", delete(admin_revoke_bypass))
+        .route(
+            "/api/admin/local-dns",
+            get(admin_list_local_dns).post(admin_upsert_local_dns),
+        )
+        .route("/api/admin/local-dns/:id", delete(admin_delete_local_dns))
+        .route(
+            "/api/admin/upstreams",
+            get(admin_get_upstreams).post(admin_set_upstreams),
+        )
+        .route("/api/admin/upstreams/test", post(admin_test_upstream))
+        .route("/api/ws", get(ws_handler))
+        .fallback(static_handler)
+        .with_state(state)
+}
+
+/// Reload custom rules and enabled remote blocklists into the live FilterEngine
+pub async fn reload_all_filters(db: &Database, filter: &FilterEngine) -> anyhow::Result<usize> {
+    filter.clear_all();
+
+    let lists = db.list_blocklists()?;
+    let mut total_loaded = 0usize;
+
+    for list in lists.into_iter().filter(|l| l.enabled) {
+        match filter.load_from_url(&list.url).await {
+            Ok(count) => {
+                total_loaded += count;
+                let _ = db.update_blocklist_count(list.id, count);
+            }
+            Err(e) => {
+                warn!("Failed to refresh blocklist '{}': {}", list.name, e);
+            }
+        }
+    }
+
+    // Apply user custom rules on top
+    for rule in db.list_rules()? {
+        if rule.rule_type == "allow" {
+            filter.add_allowed(&rule.domain);
+        } else {
+            filter.add_blocked(&rule.domain);
+        }
+    }
+
+    let (blocked, allowed) = filter.count_rules();
+    info!(
+        "Filter reload complete: {} blocked domains, {} allowed domains",
+        blocked, allowed
+    );
+    Ok(total_loaded)
+}
+
+/// Sync active bypasses from SQLite into the in-memory BypassManager
+pub fn sync_bypasses(db: &Database, bypass: &BypassManager) -> anyhow::Result<()> {
+    let active = db.list_active_bypasses()?;
+    bypass.replace_all(active);
+    Ok(())
+}
+
+/// Sync custom local DNS records from SQLite into the in-memory LocalDnsStore
+pub fn sync_local_dns(db: &Database, local_dns: &LocalDnsStore) -> anyhow::Result<()> {
+    let records = db.list_local_dns()?;
+    local_dns.replace_all(&records);
+    Ok(())
+}
+
+fn ensure_admin(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let token = extract_session_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let valid = state.db.validate_session(&token).map_err(internal)?;
+    if valid {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
+    if peer.ip().is_loopback() {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').next() {
+                if let Ok(ip) = first.trim().parse::<IpAddr>() {
+                    return ip.to_string();
+                }
+            }
+        }
+        if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            if let Ok(ip) = xri.trim().parse::<IpAddr>() {
+                return ip.to_string();
+            }
+        }
+    }
+    peer.ip().to_string()
+}
+
+// --- Auth Handlers ---
+
+async fn auth_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AuthStatusResponse>, StatusCode> {
+    let configured = state
+        .db
+        .get_setting("admin_password_hash")
+        .map_err(internal)?
+        .is_some();
+
+    let authenticated = if configured {
+        if let Some(token) = extract_session_token(&headers) {
+            state.db.validate_session(&token).unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    Ok(Json(AuthStatusResponse {
+        configured,
+        authenticated,
+    }))
+}
+
+async fn auth_setup(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<AuthSetupPayload>,
+) -> Result<Response, StatusCode> {
+    let throttle_key = extract_client_ip(&headers, peer);
+    let now = std::time::Instant::now();
+    if !state.login_throttle.is_allowed(&throttle_key, now) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    let existing = state
+        .db
+        .get_setting("admin_password_hash")
+        .map_err(internal)?;
+    if existing.is_some() {
+        return Err(StatusCode::CONFLICT);
+    }
+    // First-run takeover protection: only someone who can read the server log
+    // (and therefore the one-time token) may set the initial admin password.
+    if !state.setup_token.verify(&payload.setup_token) {
+        state.login_throttle.record_failure(&throttle_key, now);
+        warn!("Rejected admin setup from {throttle_key}: missing or invalid setup token");
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if payload.password.len() < 6 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let hash = hash_password(&payload.password).map_err(internal)?;
+    state
+        .db
+        .set_setting("admin_password_hash", &hash)
+        .map_err(internal)?;
+    state.setup_token.consume();
+    state.login_throttle.reset(&throttle_key);
+
+    let token = generate_session_token().map_err(internal)?;
+    state.db.create_session(&token, 168).map_err(internal)?;
+
+    let cookie = build_session_cookie(&token, 168 * 3600);
+    let mut resp = Json(ActionResult {
+        ok: true,
+        message: "Admin-Passwort eingerichtet".to_string(),
+    })
+    .into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<AuthPasswordPayload>,
+) -> Result<Response, StatusCode> {
+    let throttle_key = extract_client_ip(&headers, peer);
+    let now = std::time::Instant::now();
+    if !state.login_throttle.is_allowed(&throttle_key, now) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    let stored = state
+        .db
+        .get_setting("admin_password_hash")
+        .map_err(internal)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+
+    if !verify_password(&payload.password, &stored) {
+        state.login_throttle.record_failure(&throttle_key, now);
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    state.login_throttle.reset(&throttle_key);
+
+    let _ = state.db.prune_expired_sessions();
+    let token = generate_session_token().map_err(internal)?;
+    state.db.create_session(&token, 168).map_err(internal)?;
+
+    let cookie = build_session_cookie(&token, 168 * 3600);
+    let mut resp = Json(ActionResult {
+        ok: true,
+        message: "Erfolgreich angemeldet".to_string(),
+    })
+    .into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = extract_session_token(&headers) {
+        let _ = state.db.delete_session(&token);
+    }
+    let cookie = build_session_cookie("", 0);
+    let mut resp = Json(ActionResult {
+        ok: true,
+        message: "Abgemeldet".to_string(),
+    })
+    .into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+// --- Public User Portal Handlers ---
+
+async fn lookup_mac_with_fallback(arp: &ArpTable, ip_str: &str) -> Option<String> {
+    let Ok(ip) = ip_str.parse::<IpAddr>() else {
+        return None;
+    };
+    if let Some(mac) = arp.lookup(ip) {
+        return Some(mac);
+    }
+    if !ip.is_loopback() {
+        arp.refresh().await;
+        return arp.lookup(ip);
+    }
+    None
+}
+
+async fn public_me(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<PublicMeResponse>, StatusCode> {
+    let client_ip = extract_client_ip(&headers, peer);
+    let client_mac = lookup_mac_with_fallback(&state.arp, &client_ip).await;
+    let active_bypass = state
+        .bypass
+        .active_bypass_for(&client_ip, client_mac.as_deref());
+
+    let recent_requests = state
+        .db
+        .list_bypass_requests_for_client(&client_ip, client_mac.as_deref())
+        .map_err(internal)?;
+
+    Ok(Json(PublicMeResponse {
+        client_ip,
+        client_mac,
+        global_paused: state.filter.is_paused(),
+        active_bypass,
+        recent_requests,
+    }))
+}
+
+async fn create_bypass_request(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateBypassRequestPayload>,
+) -> Result<Json<BypassRequest>, StatusCode> {
+    if !(1..=1440).contains(&payload.duration_minutes) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let client_ip = extract_client_ip(&headers, peer);
+    let pending_count = state
+        .db
+        .count_pending_requests_for_ip(&client_ip)
+        .map_err(internal)?;
+    if pending_count >= 3 {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    let arp_mac = lookup_mac_with_fallback(&state.arp, &client_ip).await;
+    let user_mac = match payload.client_mac.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(raw) => Some(normalize_mac(raw).ok_or(StatusCode::BAD_REQUEST)?),
+    };
+    let resolved_mac = arp_mac.or(user_mac);
+
+    let device_name = payload
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let created = state
+        .db
+        .create_bypass_request(
+            &client_ip,
+            resolved_mac.as_deref(),
+            device_name,
+            reason,
+            payload.duration_minutes,
+        )
+        .map_err(internal)?;
+
+    info!(
+        "New bypass request #{} from {} (MAC: {:?}) for {} min",
+        created.id, created.client_ip, created.client_mac, created.duration_minutes
+    );
+    Ok(Json(created))
+}
+
+// --- Admin Handlers ---
+
+async fn get_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<DashboardStatsResponse>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+
+    let stats = state.db.get_stats().map_err(internal)?;
+    let (blocked_rules_count, allowed_rules_count) = state.filter.count_rules();
+    let cache_entries = state.dns_server.cache().entry_count().await;
+    let pending_requests_count = state.db.count_pending_requests().unwrap_or(0);
+    let active_bypasses_count = state.bypass.list_active().len();
+
+    Ok(Json(DashboardStatsResponse {
+        stats,
+        blocked_rules_count,
+        allowed_rules_count,
+        cache_entries,
+        blocking_paused: state.filter.is_paused(),
+        upstreams: state.dns_server.current_upstreams(),
+        pending_requests_count,
+        active_bypasses_count,
+    }))
+}
+
+async fn set_pause(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<PausePayload>,
+) -> Result<Json<ActionResult>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    state.filter.set_paused(payload.paused);
+    info!("DNS blocking paused = {}", payload.paused);
+    Ok(Json(ActionResult {
+        ok: true,
+        message: if payload.paused {
+            "Blocking paused".to_string()
+        } else {
+            "Blocking active".to_string()
+        },
+    }))
+}
+
+async fn get_queries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<QueryParams>,
+) -> Result<Json<Vec<StoredQuery>>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    let limit = params.limit.unwrap_or(100);
+    let rows = state
+        .db
+        .get_queries(limit, params.search.as_deref(), params.status.as_deref())
+        .map_err(internal)?;
+    Ok(Json(rows))
+}
+
+async fn get_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CustomRule>>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    let rules = state.db.list_rules().map_err(internal)?;
+    Ok(Json(rules))
+}
+
+async fn add_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<RulePayload>,
+) -> Result<Json<ActionResult>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    let domain = payload
+        .domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain.is_empty() || !domain.contains('.') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let rule_type = match payload.rule_type.as_str() {
+        "allow" | "whitelist" => "allow",
+        _ => "block",
+    };
+
+    state.db.upsert_rule(&domain, rule_type).map_err(internal)?;
+
+    if rule_type == "allow" {
+        state.filter.remove_blocked(&domain);
+        state.filter.add_allowed(&domain);
+    } else {
+        state.filter.remove_allowed(&domain);
+        state.filter.add_blocked(&domain);
+    }
+
+    Ok(Json(ActionResult {
+        ok: true,
+        message: format!("Rule '{rule_type}' added for {domain}"),
+    }))
+}
+
+async fn delete_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(domain): Path<String>,
+) -> Result<Json<ActionResult>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    state.db.delete_rule(&domain).map_err(internal)?;
+    state.filter.remove_blocked(&domain);
+    state.filter.remove_allowed(&domain);
+
+    Ok(Json(ActionResult {
+        ok: true,
+        message: format!("Rule removed for {domain}"),
+    }))
+}
+
+async fn get_lists(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<BlocklistRecord>>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    let lists = state.db.list_blocklists().map_err(internal)?;
+    Ok(Json(lists))
+}
+
+async fn add_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AddListPayload>,
+) -> Result<Json<ActionResult>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    if payload.name.trim().is_empty() || !payload.url.trim().starts_with("http") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let id = state
+        .db
+        .add_blocklist(&payload.name, &payload.url)
+        .map_err(|_| StatusCode::CONFLICT)?;
+
+    if let Ok(count) = state.filter.load_from_url(payload.url.trim()).await {
+        let _ = state.db.update_blocklist_count(id, count);
+    }
+
+    Ok(Json(ActionResult {
+        ok: true,
+        message: format!("Added blocklist '{}'", payload.name),
+    }))
+}
+
+async fn toggle_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(payload): Json<ToggleListPayload>,
+) -> Result<Json<ActionResult>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    state
+        .db
+        .toggle_blocklist(id, payload.enabled)
+        .map_err(internal)?;
+
+    let db = state.db.clone();
+    let filter = state.filter.clone();
+    tokio::spawn(async move {
+        let _ = reload_all_filters(&db, &filter).await;
+    });
+
+    Ok(Json(ActionResult {
+        ok: true,
+        message: "Blocklist updated, reloading filters...".to_string(),
+    }))
+}
+
+async fn delete_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<ActionResult>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    state.db.delete_blocklist(id).map_err(internal)?;
+
+    let db = state.db.clone();
+    let filter = state.filter.clone();
+    tokio::spawn(async move {
+        let _ = reload_all_filters(&db, &filter).await;
+    });
+
+    Ok(Json(ActionResult {
+        ok: true,
+        message: "Blocklist deleted".to_string(),
+    }))
+}
+
+async fn refresh_lists(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ActionResult>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    let count = reload_all_filters(&state.db, &state.filter)
+        .await
+        .map_err(internal)?;
+
+    Ok(Json(ActionResult {
+        ok: true,
+        message: format!("Refreshed blocklists ({count} entries loaded)"),
+    }))
+}
+
+// --- Admin Client & Bypass Management ---
+
+async fn admin_clients(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<KnownClient>>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    state.arp.refresh().await;
+
+    let mut merged: BTreeMap<String, (Option<String>, i64)> = BTreeMap::new();
+    for (ip, mac) in state.arp.all_entries() {
+        merged.insert(ip, (Some(mac), 0));
+    }
+
+    let recent = state.db.list_recent_clients().map_err(internal)?;
+    for (ip, mac, count) in recent {
+        merged
+            .entry(ip)
+            .and_modify(|entry| {
+                if entry.0.is_none() {
+                    entry.0 = mac.clone();
+                }
+                entry.1 = count;
+            })
+            .or_insert((mac, count));
+    }
+
+    let mut clients: Vec<KnownClient> = merged
+        .into_iter()
+        .map(|(ip, (mac, count))| {
+            let active_bypass = state.bypass.active_bypass_for(&ip, mac.as_deref());
+            KnownClient {
+                client_ip: ip,
+                client_mac: mac,
+                query_count: count,
+                active_bypass,
+            }
+        })
+        .collect();
+
+    clients.sort_by_key(|c| std::cmp::Reverse(c.query_count));
+    Ok(Json(clients))
+}
+
+async fn admin_list_bypass_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<BypassRequest>>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    let list = state.db.list_all_bypass_requests().map_err(internal)?;
+    Ok(Json(list))
+}
+
+async fn admin_approve_bypass_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(payload): Json<ApproveBypassPayload>,
+) -> Result<Json<ClientBypass>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    let req = state
+        .db
+        .get_bypass_request(id)
+        .map_err(internal)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let minutes = payload
+        .duration_minutes
+        .unwrap_or(req.duration_minutes)
+        .clamp(1, 10_080);
+    let expires_at = Some(Utc::now() + Duration::minutes(minutes));
+
+    let bypass = state
+        .db
+        .create_bypass(
+            Some(&req.client_ip),
+            req.client_mac.as_deref(),
+            req.device_name.as_deref(),
+            req.reason.as_deref(),
+            "request",
+            expires_at,
+        )
+        .map_err(internal)?;
+
+    let admin_note = payload
+        .admin_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    state
+        .db
+        .decide_bypass_request(id, "approved", admin_note)
+        .map_err(internal)?;
+
+    sync_bypasses(&state.db, &state.bypass).map_err(internal)?;
+    info!(
+        "Approved bypass request #{} -> bypass #{} for IP {} (MAC: {:?}) for {} min",
+        id, bypass.id, req.client_ip, req.client_mac, minutes
+    );
+    Ok(Json(bypass))
+}
+
+async fn admin_reject_bypass_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(payload): Json<RejectBypassPayload>,
+) -> Result<Json<ActionResult>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    let _req = state
+        .db
+        .get_bypass_request(id)
+        .map_err(internal)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let admin_note = payload
+        .admin_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    state
+        .db
+        .decide_bypass_request(id, "rejected", admin_note)
+        .map_err(internal)?;
+
+    Ok(Json(ActionResult {
+        ok: true,
+        message: "Anfrage abgelehnt".to_string(),
+    }))
+}
+
+async fn admin_list_bypasses(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ClientBypass>>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    let list = state.db.list_active_bypasses().map_err(internal)?;
+    Ok(Json(list))
+}
+
+async fn admin_create_bypass(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateAdminBypassPayload>,
+) -> Result<Json<ClientBypass>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+
+    let clean_ip = match payload.client_ip.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(raw) => Some(
+            raw.parse::<IpAddr>()
+                .map_err(|_| StatusCode::BAD_REQUEST)?
+                .to_string(),
+        ),
+    };
+
+    let clean_mac = match payload.client_mac.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(raw) => Some(normalize_mac(raw).ok_or(StatusCode::BAD_REQUEST)?),
+    };
+
+    if clean_ip.is_none() && clean_mac.is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let expires_at = match payload.duration_minutes {
+        Some(m) if m > 0 => Some(Utc::now() + Duration::minutes(m.min(525_600))),
+        _ => None, // Unbefristet
+    };
+
+    let device_name = payload
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let bypass = state
+        .db
+        .create_bypass(
+            clean_ip.as_deref(),
+            clean_mac.as_deref(),
+            device_name,
+            reason,
+            "admin",
+            expires_at,
+        )
+        .map_err(internal)?;
+
+    sync_bypasses(&state.db, &state.bypass).map_err(internal)?;
+    info!(
+        "Admin created bypass #{} for IP={:?}, MAC={:?}",
+        bypass.id, bypass.client_ip, bypass.client_mac
+    );
+    Ok(Json(bypass))
+}
+
+async fn admin_revoke_bypass(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<ActionResult>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    state.db.revoke_bypass(id).map_err(internal)?;
+    sync_bypasses(&state.db, &state.bypass).map_err(internal)?;
+    Ok(Json(ActionResult {
+        ok: true,
+        message: "Freigabe widerrufen".to_string(),
+    }))
+}
+
+// --- Admin Local DNS & Upstream Settings ---
+
+fn is_valid_local_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 253
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+async fn admin_list_local_dns(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<LocalDnsRecord>>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    let records = state.db.list_local_dns().map_err(internal)?;
+    Ok(Json(records))
+}
+
+async fn admin_upsert_local_dns(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpsertLocalDnsPayload>,
+) -> Result<Json<LocalDnsRecord>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+
+    let domain = payload
+        .domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if !is_valid_local_domain(&domain) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let record_type = payload.record_type.trim().to_ascii_uppercase();
+    let clean_value = match record_type.as_str() {
+        "A" => payload
+            .value
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .to_string(),
+        "AAAA" => payload
+            .value
+            .trim()
+            .parse::<Ipv6Addr>()
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .to_string(),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    let ttl = payload.ttl.unwrap_or(300).clamp(10, 86400) as u32;
+
+    let record = state
+        .db
+        .upsert_local_dns(&domain, &record_type, &clean_value, ttl)
+        .map_err(internal)?;
+    sync_local_dns(&state.db, &state.local_dns).map_err(internal)?;
+
+    info!(
+        "Upserted Local DNS record #{}: {} {} -> {} (ttl={}s)",
+        record.id, record.domain, record.record_type, record.value, record.ttl
+    );
+    Ok(Json(record))
+}
+
+async fn admin_delete_local_dns(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<ActionResult>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    state.db.delete_local_dns(id).map_err(internal)?;
+    sync_local_dns(&state.db, &state.local_dns).map_err(internal)?;
+    Ok(Json(ActionResult {
+        ok: true,
+        message: "Local DNS record deleted".to_string(),
+    }))
+}
+
+async fn admin_get_upstreams(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<UpstreamsResponse>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+    Ok(Json(UpstreamsResponse {
+        upstreams: state.dns_server.current_upstreams(),
+    }))
+}
+
+async fn admin_set_upstreams(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdateUpstreamsPayload>,
+) -> Result<Json<UpdateUpstreamsResponse>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+
+    let cleaned: Vec<String> = payload
+        .upstreams
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    for entry in &cleaned {
+        UpstreamProtocol::parse(entry).map_err(|_| StatusCode::BAD_REQUEST)?;
+    }
+
+    let new_resolver =
+        Arc::new(UpstreamResolver::new(&cleaned).map_err(|_| StatusCode::BAD_REQUEST)?);
+    let active = new_resolver.configured_upstreams();
+
+    state.db.set_upstreams_setting(&active).map_err(internal)?;
+
+    state.dns_server.replace_upstream(new_resolver);
+    info!("Updated live DNS upstreams: {:?}", active);
+
+    Ok(Json(UpdateUpstreamsResponse {
+        ok: true,
+        upstreams: active,
+    }))
+}
+
+async fn admin_test_upstream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<TestUpstreamPayload>,
+) -> Result<Json<TestUpstreamResponse>, StatusCode> {
+    ensure_admin(&state, &headers)?;
+
+    let trimmed = payload.upstream.trim();
+    if trimmed.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let canonical_name = UpstreamProtocol::parse(trimmed)
+        .map(|p| p.display_name())
+        .unwrap_or_else(|_| trimmed.to_string());
+
+    match test_upstream(trimmed).await {
+        Ok((latency_ms, answers)) => Ok(Json(TestUpstreamResponse {
+            ok: true,
+            upstream: canonical_name,
+            latency_ms,
+            answers,
+            error: None,
+        })),
+        Err(err) => Ok(Json(TestUpstreamResponse {
+            ok: false,
+            upstream: canonical_name,
+            latency_ms: 0.0,
+            answers: Vec::new(),
+            error: Some(err.to_string()),
+        })),
+    }
+}
+
+// --- WebSocket & Static Assets ---
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<WsQueryParams>,
+) -> Result<Response, StatusCode> {
+    let token = extract_session_token(&headers).or(query.token);
+    let Some(t) = token else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if !state.db.validate_session(&t).unwrap_or(false) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(ws.on_upgrade(move |socket| handle_ws(socket, state)))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: AppState) {
+    let mut rx = state.dns_server.subscribe();
+    while let Ok(ev) = rx.recv().await {
+        if let Ok(json) = serde_json::to_string(&ev) {
+            if socket.send(WsMessage::Text(json)).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+async fn static_handler(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let asset_path = if path.is_empty() { "index.html" } else { path };
+
+    match FrontendAssets::get(asset_path) {
+        Some(content) => {
+            let mime = mime_guess::from_path(asset_path).first_or_octet_stream();
+            ([(header::CONTENT_TYPE, mime.as_ref())], content.data).into_response()
+        }
+        None => match FrontendAssets::get("index.html") {
+            Some(content) => ([(header::CONTENT_TYPE, "text/html")], content.data).into_response(),
+            None => (StatusCode::NOT_FOUND, "Frontend not built yet").into_response(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Method, Request};
+    use dns_blocker_core::server::{QueryEvent, QueryStatus};
+    use tower::ServiceExt;
+
+    const TEST_SETUP_TOKEN: &str = "test-setup-token";
+
+    fn test_app_state() -> (AppState, String) {
+        let db = Database::open(":memory:").unwrap();
+        let token = "test_admin_token_123".to_string();
+        db.create_session(&token, 24).unwrap();
+
+        let filter = FilterEngine::new();
+        let upstream =
+            Arc::new(UpstreamResolver::new(&["udp://185.222.222.222:53".to_string()]).unwrap());
+        let bypass = BypassManager::new();
+        let arp = ArpTable::new();
+        let local_dns = LocalDnsStore::new();
+        let (dns_server, _rx) = DnsServer::new(
+            filter.clone(),
+            upstream,
+            bypass.clone(),
+            arp.clone(),
+            local_dns.clone(),
+            100,
+        );
+
+        let state = AppState {
+            db,
+            filter,
+            dns_server,
+            bypass,
+            arp,
+            local_dns,
+            login_throttle: Arc::new(LoginThrottle::new()),
+            setup_token: Arc::new(SetupToken::new(Some(TEST_SETUP_TOKEN.to_string()))),
+        };
+        (state, token)
+    }
+
+    async fn json_body(resp: Response) -> serde_json::Value {
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_admin_auth_required_on_new_endpoints() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state);
+
+        for (method, path, body) in [
+            (Method::GET, "/api/admin/local-dns", None),
+            (
+                Method::POST,
+                "/api/admin/local-dns",
+                Some(r#"{"domain":"nas.local","record_type":"A","value":"192.168.1.2"}"#),
+            ),
+            (Method::DELETE, "/api/admin/local-dns/1", None),
+            (Method::GET, "/api/admin/upstreams", None),
+            (
+                Method::POST,
+                "/api/admin/upstreams",
+                Some(r#"{"upstreams":["1.1.1.1"]}"#),
+            ),
+            (
+                Method::POST,
+                "/api/admin/upstreams/test",
+                Some(r#"{"upstream":"1.1.1.1"}"#),
+            ),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.unwrap_or("")))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "failed on {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_dns_endpoints_and_validation() {
+        let (state, token) = test_app_state();
+        let app = build_router(state.clone());
+
+        // Invalid IPv4 for A record -> 400
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/local-dns")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"domain":"nas.local","record_type":"A","value":"::1"}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Invalid IPv6 for AAAA record -> 400
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/local-dns")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"domain":"nas.local","record_type":"AAAA","value":"10.0.0.1"}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Valid A record with default TTL (300)
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/local-dns")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"domain":"NAS.Local.","record_type":"A","value":"192.168.1.50"}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let created = json_body(resp).await;
+        assert_eq!(created["domain"], "nas.local");
+        assert_eq!(created["record_type"], "A");
+        assert_eq!(created["ttl"], 300);
+        let id = created["id"].as_i64().unwrap();
+
+        // In-memory store must be synced immediately
+        assert!(state
+            .local_dns
+            .lookup("nas.local", dns_blocker_core::local_dns::RecordType::A)
+            .is_some());
+
+        // List records
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/admin/local-dns")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list = json_body(resp).await;
+        assert_eq!(list.as_array().unwrap().len(), 1);
+
+        // Delete record
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/admin/local-dns/{id}"))
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let del_body = json_body(resp).await;
+        assert_eq!(del_body["ok"], true);
+        assert!(state
+            .local_dns
+            .lookup("nas.local", dns_blocker_core::local_dns::RecordType::A)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_upstreams_endpoints_and_live_stats() {
+        let (state, token) = test_app_state();
+        state
+            .db
+            .insert_queries(&[
+                QueryEvent {
+                    timestamp: Utc::now(),
+                    client_ip: "127.0.0.1".into(),
+                    client_mac: None,
+                    domain: "nas.local".into(),
+                    query_type: "A".into(),
+                    status: QueryStatus::Local,
+                    upstream: Some("local-dns".into()),
+                    latency_ms: 0.1,
+                },
+                QueryEvent {
+                    timestamp: Utc::now(),
+                    client_ip: "127.0.0.1".into(),
+                    client_mac: None,
+                    domain: "err.test".into(),
+                    query_type: "A".into(),
+                    status: QueryStatus::Error,
+                    upstream: None,
+                    latency_ms: 2.0,
+                },
+            ])
+            .unwrap();
+
+        let app = build_router(state.clone());
+
+        // Empty upstreams rejected -> 400
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/upstreams")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"upstreams":[]}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Invalid entry rejected -> 400
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/upstreams")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"upstreams":["http://invalid.example"]}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Valid update hot-swaps and persists
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/upstreams")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"upstreams":["https://doh.dns.sb/dns-query","1.1.1.1"]}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(
+            body["upstreams"],
+            serde_json::json!(["https://doh.dns.sb/dns-query", "udp://1.1.1.1:53"])
+        );
+
+        let persisted = state.db.get_setting("upstreams_json").unwrap().unwrap();
+        assert!(persisted.contains("udp://1.1.1.1:53"));
+
+        // GET /api/admin/upstreams reflects live upstreams
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/admin/upstreams")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let up_body = json_body(resp).await;
+        assert_eq!(
+            up_body["upstreams"],
+            serde_json::json!(["https://doh.dns.sb/dns-query", "udp://1.1.1.1:53"])
+        );
+
+        // GET /api/stats reflects live upstreams + local_queries + error_queries
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/stats")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let stats = json_body(resp).await;
+        assert_eq!(stats["local_queries"], 1);
+        assert_eq!(stats["error_queries"], 1);
+        assert_eq!(
+            stats["upstreams"],
+            serde_json::json!(["https://doh.dns.sb/dns-query", "udp://1.1.1.1:53"])
+        );
+
+        // POST /api/admin/upstreams/test with invalid upstream returns ok=false, error!=null
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/upstreams/test")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"upstream":"http://invalid.example"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let test_err = json_body(resp).await;
+        assert_eq!(test_err["ok"], false);
+        assert!(test_err["error"].as_str().is_some());
+    }
+
+    fn setup_request(body: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/setup")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 50000))))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_setup_requires_one_time_token() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state);
+
+        // Missing token -> 403
+        let resp = app
+            .clone()
+            .oneshot(setup_request(r#"{"password":"supersecret"}"#))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Wrong token -> 403
+        let resp = app
+            .clone()
+            .oneshot(setup_request(
+                r#"{"password":"supersecret","setup_token":"guess"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Right token but too-short password -> 400, token stays valid
+        let body = format!(r#"{{"password":"short","setup_token":"{TEST_SETUP_TOKEN}"}}"#);
+        let resp = app.clone().oneshot(setup_request(&body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Right token and valid password -> 200 with a session cookie
+        let body = format!(r#"{{"password":"supersecret","setup_token":"{TEST_SETUP_TOKEN}"}}"#);
+        let resp = app.clone().oneshot(setup_request(&body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::SET_COOKIE).is_some());
+
+        // Already configured -> 409, even with the old token
+        let resp = app.clone().oneshot(setup_request(&body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn test_setup_wrong_tokens_trigger_lockout() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state);
+
+        for _ in 0..crate::auth::LOGIN_MAX_FAILURES {
+            let resp = app
+                .clone()
+                .oneshot(setup_request(
+                    r#"{"password":"supersecret","setup_token":"guess"}"#,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Locked out: even the correct token is refused for now
+        let body = format!(r#"{{"password":"supersecret","setup_token":"{TEST_SETUP_TOKEN}"}}"#);
+        let resp = app.clone().oneshot(setup_request(&body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+}

@@ -1,0 +1,460 @@
+use anyhow::{anyhow, Context, Result};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{Name, RecordType};
+use quinn::{ClientConfig as QuinnClientConfig, Connection, Endpoint};
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use rustls::pki_types::ServerName;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
+use tracing::{debug, warn};
+use url::Url;
+
+const DNS_MESSAGE_MIME: &str = "application/dns-message";
+
+/// Default DNS.SB DoH endpoint
+pub const DEFAULT_DNS_SB_DOH: &str = "https://doh.dns.sb/dns-query";
+/// Default DNS.SB IPv4 addresses (used for bootstrap so DoH never loops)
+pub const DNS_SB_IPV4_1: Ipv4Addr = Ipv4Addr::new(185, 222, 222, 222);
+pub const DNS_SB_IPV4_2: Ipv4Addr = Ipv4Addr::new(45, 11, 45, 11);
+
+#[derive(Clone, Debug)]
+pub enum UpstreamProtocol {
+    /// DNS-over-HTTPS (RFC 8484), e.g. https://doh.dns.sb/dns-query
+    DoH { url: String },
+    /// DNS-over-QUIC (RFC 9250), e.g. quic://unfiltered.adguard-dns.com:853
+    DoQ { host: String, port: u16 },
+    /// Plain UDP DNS fallback, e.g. udp://185.222.222.222:53
+    Udp { addr: SocketAddr },
+}
+
+impl UpstreamProtocol {
+    /// Parse an upstream URL string:
+    /// - `https://...` -> DoH
+    /// - `quic://host[:port]` or `doq://host[:port]` -> DoQ (default port 853)
+    /// - `udp://ip[:port]` or `ip:port` -> UDP (default port 53)
+    pub fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Upstream URL must not be empty"));
+        }
+        if trimmed.starts_with("https://") {
+            let parsed = Url::parse(trimmed).context("Invalid DoH URL")?;
+            let host = parsed
+                .host_str()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| anyhow!("Missing host in DoH URL"))?;
+            let _ = host;
+            Ok(Self::DoH {
+                url: parsed.to_string(),
+            })
+        } else if trimmed.starts_with("quic://") || trimmed.starts_with("doq://") {
+            let normalized = if let Some(rest) = trimmed.strip_prefix("doq://") {
+                format!("quic://{rest}")
+            } else {
+                trimmed.to_string()
+            };
+            let parsed = Url::parse(&normalized).context("Invalid DoQ URL")?;
+            let host = parsed
+                .host_str()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| anyhow!("Missing host in DoQ URL"))?
+                .to_string();
+            let port = parsed.port().unwrap_or(853);
+            Ok(Self::DoQ { host, port })
+        } else if trimmed.contains("://") && !trimmed.starts_with("udp://") {
+            Err(anyhow!("Unsupported upstream protocol: {trimmed}"))
+        } else {
+            let addr_str = trimmed.strip_prefix("udp://").unwrap_or(trimmed);
+            let addr: SocketAddr = if let Ok(sock) = addr_str.parse::<SocketAddr>() {
+                sock
+            } else if let Ok(ip) = addr_str
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+            {
+                SocketAddr::new(ip, 53)
+            } else {
+                return Err(anyhow!("Invalid UDP upstream address: {trimmed}"));
+            };
+            Ok(Self::Udp { addr })
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::DoH { url } => url.clone(),
+            Self::DoQ { host, port } => format!("quic://{host}:{port}"),
+            Self::Udp { addr } => format!("udp://{addr}"),
+        }
+    }
+}
+
+struct DoqSession {
+    host: String,
+    port: u16,
+    connection: Mutex<Option<Connection>>,
+}
+
+pub struct UpstreamResolver {
+    upstreams: Vec<UpstreamProtocol>,
+    http_client: reqwest::Client,
+    quic_endpoint: Option<Endpoint>,
+    doq_sessions: Vec<Arc<DoqSession>>,
+}
+
+impl UpstreamResolver {
+    pub fn new(upstream_urls: &[String]) -> Result<Self> {
+        let mut upstreams = Vec::new();
+        for u in upstream_urls {
+            upstreams.push(UpstreamProtocol::parse(u)?);
+        }
+        if upstreams.is_empty() {
+            upstreams.push(UpstreamProtocol::DoH {
+                url: DEFAULT_DNS_SB_DOH.to_string(),
+            });
+        }
+
+        // Build HTTP client for DoH with DNS.SB bootstrap IPs so it works even
+        // when this server is the host's primary DNS resolver.
+        let dns_sb_addrs = [
+            SocketAddr::new(IpAddr::V4(DNS_SB_IPV4_1), 443),
+            SocketAddr::new(IpAddr::V4(DNS_SB_IPV4_2), 443),
+        ];
+
+        let http_client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .resolve_to_addrs("doh.dns.sb", &dns_sb_addrs)
+            .build()
+            .context("Failed to build DoH HTTP client")?;
+
+        // Prepare QUIC client endpoint only if any DoQ upstream is configured
+        let has_doq = upstreams
+            .iter()
+            .any(|u| matches!(u, UpstreamProtocol::DoQ { .. }));
+
+        let quic_endpoint = if has_doq {
+            Some(build_doq_endpoint()?)
+        } else {
+            None
+        };
+
+        let doq_sessions = upstreams
+            .iter()
+            .filter_map(|u| match u {
+                UpstreamProtocol::DoQ { host, port } => Some(Arc::new(DoqSession {
+                    host: host.clone(),
+                    port: *port,
+                    connection: Mutex::new(None),
+                })),
+                _ => None,
+            })
+            .collect();
+
+        Ok(Self {
+            upstreams,
+            http_client,
+            quic_endpoint,
+            doq_sessions,
+        })
+    }
+
+    pub fn configured_upstreams(&self) -> Vec<String> {
+        self.upstreams.iter().map(|u| u.display_name()).collect()
+    }
+
+    /// Forward a raw DNS query packet to configured upstreams in order until one succeeds.
+    pub async fn resolve(&self, query_packet: &[u8]) -> Result<(Vec<u8>, String)> {
+        let mut last_err = anyhow!("No upstreams configured");
+
+        for upstream in &self.upstreams {
+            let res = match upstream {
+                UpstreamProtocol::DoH { url } => self.query_doh(url, query_packet).await,
+                UpstreamProtocol::DoQ { host, port } => {
+                    self.query_doq(host, *port, query_packet).await
+                }
+                UpstreamProtocol::Udp { addr } => self.query_udp(*addr, query_packet).await,
+            };
+
+            match res {
+                Ok(response) => return Ok((response, upstream.display_name())),
+                Err(err) => {
+                    warn!("Upstream {} failed: {}", upstream.display_name(), err);
+                    last_err = err;
+                }
+            }
+        }
+
+        Err(last_err)
+    }
+
+    async fn query_doh(&self, url: &str, query_packet: &[u8]) -> Result<Vec<u8>> {
+        let resp = self
+            .http_client
+            .post(url)
+            .header(CONTENT_TYPE, DNS_MESSAGE_MIME)
+            .header(ACCEPT, DNS_MESSAGE_MIME)
+            .body(query_packet.to_vec())
+            .send()
+            .await
+            .context("DoH HTTP request failed")?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow!("DoH server returned HTTP {}", resp.status()));
+        }
+
+        let bytes = resp.bytes().await.context("Failed reading DoH body")?;
+        Ok(bytes.to_vec())
+    }
+
+    async fn query_doq(&self, host: &str, port: u16, query_packet: &[u8]) -> Result<Vec<u8>> {
+        let endpoint = self
+            .quic_endpoint
+            .as_ref()
+            .ok_or_else(|| anyhow!("QUIC endpoint not initialized"))?;
+
+        let session = self
+            .doq_sessions
+            .iter()
+            .find(|s| s.host == host && s.port == port)
+            .ok_or_else(|| anyhow!("DoQ session not found for {host}:{port}"))?;
+
+        // Grab or establish a QUIC connection
+        let conn = {
+            let mut guard = session.connection.lock().await;
+            let needs_connect = match guard.as_ref() {
+                Some(c) => c.close_reason().is_some(),
+                None => true,
+            };
+
+            if needs_connect {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+                    .await
+                    .context("Failed to resolve DoQ host")?
+                    .collect();
+                let addr = addrs
+                    .iter()
+                    .find(|a| a.is_ipv4())
+                    .or_else(|| addrs.first())
+                    .copied()
+                    .ok_or_else(|| anyhow!("No IP addresses resolved for DoQ host {host}"))?;
+
+                debug!("Establishing new DoQ connection to {} ({})", host, addr);
+                let new_conn =
+                    tokio::time::timeout(Duration::from_secs(5), endpoint.connect(addr, host)?)
+                        .await
+                        .context("DoQ connect timeout")?
+                        .context("DoQ handshake failed")?;
+
+                *guard = Some(new_conn.clone());
+                new_conn
+            } else {
+                guard.as_ref().unwrap().clone()
+            }
+        };
+
+        // RFC 9250 Section 4.2.1: Message ID SHOULD be set to 0 over DoQ
+        let orig_id = if query_packet.len() >= 2 {
+            [query_packet[0], query_packet[1]]
+        } else {
+            return Err(anyhow!("DNS query packet too short"));
+        };
+
+        let mut payload = query_packet.to_vec();
+        payload[0] = 0;
+        payload[1] = 0;
+
+        let len_prefix = (payload.len() as u16).to_be_bytes();
+
+        let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(5), conn.open_bi())
+            .await
+            .context("DoQ open_bi timeout")?
+            .context("Failed to open DoQ stream")?;
+
+        send.write_all(&len_prefix).await?;
+        send.write_all(&payload).await?;
+        send.finish()?;
+
+        // Read 2-byte big-endian length prefix
+        let mut resp_len_buf = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut resp_len_buf))
+            .await
+            .context("DoQ read length timeout")?
+            .context("Failed to read DoQ response length")?;
+
+        let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
+        let mut resp_buf = vec![0u8; resp_len];
+        tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut resp_buf))
+            .await
+            .context("DoQ read payload timeout")?
+            .context("Failed to read DoQ response payload")?;
+
+        // Restore original DNS Transaction ID
+        if resp_buf.len() >= 2 {
+            resp_buf[0] = orig_id[0];
+            resp_buf[1] = orig_id[1];
+        }
+
+        Ok(resp_buf)
+    }
+
+    async fn query_udp(&self, addr: SocketAddr, query_packet: &[u8]) -> Result<Vec<u8>> {
+        let bind_addr = if addr.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = UdpSocket::bind(bind_addr).await?;
+        socket.send_to(query_packet, addr).await?;
+
+        let mut buf = vec![0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+            .await
+            .context("UDP upstream timeout")??;
+
+        buf.truncate(len);
+        Ok(buf)
+    }
+}
+
+fn build_doq_endpoint() -> Result<Endpoint> {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+
+    // RFC 9250 ALPN identifier for DNS-over-QUIC
+    tls_config.alpn_protocols = vec![b"doq".to_vec()];
+
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
+        .map_err(|e| anyhow!("Failed to create QUIC TLS config: {e}"))?;
+
+    let client_config = QuinnClientConfig::new(Arc::new(quic_crypto));
+
+    let mut endpoint = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
+    endpoint.set_default_client_config(client_config);
+
+    // Reference ServerName to avoid unused import warnings if needed
+    let _ = ServerName::try_from("localhost");
+
+    Ok(endpoint)
+}
+
+/// Test a single upstream server by sending a real DNS `A` query for `example.com.`.
+pub async fn test_upstream(upstream_url: &str) -> Result<(f64, Vec<String>)> {
+    let trimmed = upstream_url.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Upstream URL must not be empty"));
+    }
+
+    let resolver = UpstreamResolver::new(&[trimmed.to_string()])?;
+
+    let qname = Name::from_ascii("example.com.").context("Invalid test query domain")?;
+    let tx_id = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+        & 0xffff) as u16;
+
+    let mut msg = Message::new();
+    msg.set_id(tx_id)
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(true)
+        .add_query(Query::query(qname, RecordType::A));
+
+    let query_bytes = msg.to_vec().context("Failed to serialize DNS test query")?;
+
+    let start = Instant::now();
+    let (resp_bytes, _) = resolver.resolve(&query_bytes).await?;
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    let resp = Message::from_vec(&resp_bytes).context("Failed to parse DNS test response")?;
+    if resp.response_code() != ResponseCode::NoError {
+        return Err(anyhow!(
+            "Upstream returned DNS response code {}",
+            resp.response_code()
+        ));
+    }
+
+    let answers: Vec<String> = resp
+        .answers()
+        .iter()
+        .filter_map(|record| record.data().map(|rdata| rdata.to_string()))
+        .collect();
+
+    Ok((latency_ms, answers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::{RData, Record};
+
+    #[test]
+    fn test_upstream_protocol_parse() {
+        assert!(matches!(
+            UpstreamProtocol::parse("https://doh.dns.sb/dns-query").unwrap(),
+            UpstreamProtocol::DoH { .. }
+        ));
+        assert!(matches!(
+            UpstreamProtocol::parse("doq://unfiltered.adguard-dns.com").unwrap(),
+            UpstreamProtocol::DoQ { port: 853, .. }
+        ));
+        assert!(matches!(
+            UpstreamProtocol::parse("1.1.1.1").unwrap(),
+            UpstreamProtocol::Udp { .. }
+        ));
+        assert!(matches!(
+            UpstreamProtocol::parse("udp://[::1]:5353").unwrap(),
+            UpstreamProtocol::Udp { .. }
+        ));
+        assert!(UpstreamProtocol::parse("").is_err());
+        assert!(UpstreamProtocol::parse("http://insecure.example/dns-query").is_err());
+        assert!(UpstreamProtocol::parse("not-an-upstream").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_upstream_live_roundtrip_udp() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let mut resp = Message::new();
+                resp.set_id(req.id())
+                    .set_message_type(MessageType::Response)
+                    .set_op_code(req.op_code())
+                    .set_recursion_desired(req.recursion_desired())
+                    .set_recursion_available(true)
+                    .set_response_code(ResponseCode::NoError);
+                for q in req.queries() {
+                    resp.add_query(q.clone());
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(93, 184, 216, 34))),
+                    ));
+                }
+                let bytes = resp.to_vec().unwrap();
+                let _ = socket.send_to(&bytes, peer).await;
+            }
+        });
+
+        let upstream_str = format!("udp://{addr}");
+        let (latency_ms, answers) = test_upstream(&upstream_str).await.unwrap();
+        assert!(latency_ms >= 0.0);
+        assert_eq!(answers, vec!["93.184.216.34".to_string()]);
+    }
+}
