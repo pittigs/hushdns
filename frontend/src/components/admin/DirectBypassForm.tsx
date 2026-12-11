@@ -13,7 +13,7 @@ export default function DirectBypassForm({
   knownClients,
   onCreated,
   showToast,
-  handleApiError,
+  reportError,
 }: DirectBypassFormProps) {
   const [bypassIp, setBypassIp] = useState('');
   const [bypassMac, setBypassMac] = useState('');
@@ -43,8 +43,7 @@ export default function DirectBypassForm({
       await onCreated();
       showToast('Client-Freigabe aktiviert');
     } catch (e) {
-      handleApiError(e);
-      showToast('Ungültige IP- oder MAC-Adresse', true);
+      reportError(e, 'Ungültige IP- oder MAC-Adresse');
     }
   };
 

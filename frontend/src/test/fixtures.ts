@@ -150,7 +150,9 @@ export class FakeWebSocket {
   close() {}
 }
 
-export function installAdminMocks(overrides: Record<string, MockResponseInit> = {}) {
+export function installAdminMocks(
+  overrides: Record<string, MockResponseInit | (() => MockResponseInit)> = {}
+) {
   FakeWebSocket.urls = [];
   vi.stubGlobal('WebSocket', FakeWebSocket);
   return installFetchRoutes({ ...adminRoutes, ...overrides });

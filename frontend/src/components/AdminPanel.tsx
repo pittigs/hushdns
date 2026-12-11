@@ -10,11 +10,13 @@ import {
   QueryRecord,
   UnauthorizedError,
 } from '../api';
+import { describeApiError } from '../errors';
 import SettingsTab from './SettingsTab';
 import AdminHeader, { AdminTab } from './admin/AdminHeader';
 import BypassesTab from './admin/BypassesTab';
 import DashboardTab from './admin/DashboardTab';
 import ListsTab from './admin/ListsTab';
+import { TabState } from './admin/LoadState';
 import QueryLogTab from './admin/QueryLogTab';
 import RulesTab from './admin/RulesTab';
 import Toast from './admin/Toast';
@@ -25,6 +27,8 @@ interface AdminPanelProps {
   onOpenPortal: () => void;
   onUnauthorized: () => void;
 }
+
+type DataKey = 'stats' | 'queries' | 'rules' | 'lists' | 'bypasses';
 
 export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelProps) {
   const [tab, setTab] = useState<AdminTab>('dashboard');
@@ -37,63 +41,91 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
   const [knownClients, setKnownClients] = useState<KnownClient[]>([]);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [loaded, setLoaded] = useState<Partial<Record<DataKey, boolean>>>({});
+  const [loadErrors, setLoadErrors] = useState<Partial<Record<DataKey, string>>>({});
   const { toast, showToast } = useToast();
 
-  const handleApiError = useCallback(
-    (err: unknown) => {
+  const reportError = useCallback(
+    (err: unknown, fallback: string) => {
       if (err instanceof UnauthorizedError) {
         onUnauthorized();
+        return;
+      }
+      showToast(describeApiError(err, fallback), true);
+    },
+    [onUnauthorized, showToast]
+  );
+
+  /** Run a loader and record its loaded/error state for the tab UI. */
+  const track = useCallback(
+    async (key: DataKey, fallback: string, load: () => Promise<void>) => {
+      try {
+        await load();
+        setLoaded((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+        setLoadErrors((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      } catch (e) {
+        if (e instanceof UnauthorizedError) {
+          onUnauthorized();
+          return;
+        }
+        const message = describeApiError(e, fallback);
+        setLoadErrors((prev) => (prev[key] === message ? prev : { ...prev, [key]: message }));
       }
     },
     [onUnauthorized]
   );
 
-  const loadStats = useCallback(async () => {
-    try {
-      setStats(await api.getStats());
-    } catch (e) {
-      handleApiError(e);
-    }
-  }, [handleApiError]);
+  const loadStats = useCallback(
+    () =>
+      track('stats', 'Statistiken konnten nicht geladen werden.', async () => {
+        setStats(await api.getStats());
+      }),
+    [track]
+  );
 
-  const loadQueries = useCallback(async () => {
-    try {
-      setQueries(await api.getQueries(150, search, statusFilter));
-    } catch (e) {
-      handleApiError(e);
-    }
-  }, [search, statusFilter, handleApiError]);
+  const loadQueries = useCallback(
+    () =>
+      track('queries', 'Query-Log konnte nicht geladen werden.', async () => {
+        setQueries(await api.getQueries(150, search, statusFilter));
+      }),
+    [track, search, statusFilter]
+  );
 
-  const loadRules = useCallback(async () => {
-    try {
-      setRules(await api.getRules());
-    } catch (e) {
-      handleApiError(e);
-    }
-  }, [handleApiError]);
+  const loadRules = useCallback(
+    () =>
+      track('rules', 'Regeln konnten nicht geladen werden.', async () => {
+        setRules(await api.getRules());
+      }),
+    [track]
+  );
 
-  const loadLists = useCallback(async () => {
-    try {
-      setLists(await api.getLists());
-    } catch (e) {
-      handleApiError(e);
-    }
-  }, [handleApiError]);
+  const loadLists = useCallback(
+    () =>
+      track('lists', 'Blocklisten konnten nicht geladen werden.', async () => {
+        setLists(await api.getLists());
+      }),
+    [track]
+  );
 
-  const loadBypassData = useCallback(async () => {
-    try {
-      const [reqs, active, clients] = await Promise.all([
-        api.getBypassRequests(),
-        api.getActiveBypasses(),
-        api.getKnownClients(),
-      ]);
-      setBypassRequests(reqs);
-      setActiveBypasses(active);
-      setKnownClients(clients);
-    } catch (e) {
-      handleApiError(e);
-    }
-  }, [handleApiError]);
+  const loadBypassData = useCallback(
+    () =>
+      track('bypasses', 'Freigaben konnten nicht geladen werden.', async () => {
+        const [reqs, active, clients] = await Promise.all([
+          api.getBypassRequests(),
+          api.getActiveBypasses(),
+          api.getKnownClients(),
+        ]);
+        setBypassRequests(reqs);
+        setActiveBypasses(active);
+        setKnownClients(clients);
+      }),
+    [track]
+  );
 
   useEffect(() => {
     loadStats();
@@ -129,13 +161,17 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
       await loadStats();
       showToast(next ? 'DNS-Blocking pausiert' : 'DNS-Blocking aktiviert');
     } catch (e) {
-      handleApiError(e);
+      reportError(e, 'Blocking-Status konnte nicht geändert werden.');
     }
   };
 
   const handleLogout = async () => {
-    await api.logoutAdmin();
-    onUnauthorized();
+    try {
+      await api.logoutAdmin();
+      onUnauthorized();
+    } catch (e) {
+      reportError(e, 'Abmelden fehlgeschlagen.');
+    }
   };
 
   const reloadRulesAndStats = useCallback(
@@ -149,7 +185,7 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
 
   const pendingCount =
     stats?.pending_requests_count ?? bypassRequests.filter((r) => r.status === 'pending').length;
-  const ctx = { showToast, handleApiError };
+  const ctx = { showToast, reportError };
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -166,34 +202,73 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        {tab === 'dashboard' && stats && <DashboardTab stats={stats} />}
+        {tab === 'dashboard' && (
+          <TabState
+            loaded={Boolean(loaded.stats && stats)}
+            error={loadErrors.stats}
+            loadingLabel="Lade Dashboard…"
+            onRetry={loadStats}
+          >
+            {stats && <DashboardTab stats={stats} />}
+          </TabState>
+        )}
 
         {tab === 'bypasses' && (
-          <BypassesTab
-            bypassRequests={bypassRequests}
-            activeBypasses={activeBypasses}
-            knownClients={knownClients}
-            onChanged={reloadBypassesAndStats}
-            {...ctx}
-          />
+          <TabState
+            loaded={Boolean(loaded.bypasses)}
+            error={loadErrors.bypasses}
+            loadingLabel="Lade Freigaben…"
+            onRetry={loadBypassData}
+          >
+            <BypassesTab
+              bypassRequests={bypassRequests}
+              activeBypasses={activeBypasses}
+              knownClients={knownClients}
+              onChanged={reloadBypassesAndStats}
+              {...ctx}
+            />
+          </TabState>
         )}
 
         {tab === 'logs' && (
-          <QueryLogTab
-            queries={queries}
-            search={search}
-            onSearchChange={setSearch}
-            statusFilter={statusFilter}
-            onStatusFilterChange={setStatusFilter}
-            onRulesChanged={reloadRulesAndStats}
-            {...ctx}
-          />
+          <TabState
+            loaded={Boolean(loaded.queries)}
+            error={loadErrors.queries}
+            loadingLabel="Lade Query-Log…"
+            onRetry={loadQueries}
+          >
+            <QueryLogTab
+              queries={queries}
+              search={search}
+              onSearchChange={setSearch}
+              statusFilter={statusFilter}
+              onStatusFilterChange={setStatusFilter}
+              onRulesChanged={reloadRulesAndStats}
+              {...ctx}
+            />
+          </TabState>
         )}
 
-        {tab === 'rules' && <RulesTab rules={rules} onChanged={reloadRulesAndStats} {...ctx} />}
+        {tab === 'rules' && (
+          <TabState
+            loaded={Boolean(loaded.rules)}
+            error={loadErrors.rules}
+            loadingLabel="Lade Regeln…"
+            onRetry={loadRules}
+          >
+            <RulesTab rules={rules} onChanged={reloadRulesAndStats} {...ctx} />
+          </TabState>
+        )}
 
         {tab === 'lists' && (
-          <ListsTab lists={lists} reloadLists={loadLists} reloadStats={loadStats} {...ctx} />
+          <TabState
+            loaded={Boolean(loaded.lists)}
+            error={loadErrors.lists}
+            loadingLabel="Lade Blocklisten…"
+            onRetry={loadLists}
+          >
+            <ListsTab lists={lists} reloadLists={loadLists} reloadStats={loadStats} {...ctx} />
+          </TabState>
         )}
 
         {tab === 'settings' && (

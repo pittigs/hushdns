@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { AlertCircle, CheckCircle2, KeyRound, Loader2, Save } from 'lucide-react';
 import { api, HttpError, UnauthorizedError } from '../../api';
-import { extractErrorMessage } from './settingsUtils';
+import { describeApiError, extractErrorMessage } from '../../errors';
 
 export const MIN_PASSWORD_LENGTH = 6;
 
@@ -19,7 +19,7 @@ function passwordErrorMessage(err: unknown): string {
       `Das neue Passwort muss mindestens ${MIN_PASSWORD_LENGTH} Zeichen lang sein.`
     );
   }
-  return extractErrorMessage(err, 'Passwort konnte nicht geändert werden.');
+  return describeApiError(err, 'Passwort konnte nicht geändert werden.');
 }
 
 const inputClass =

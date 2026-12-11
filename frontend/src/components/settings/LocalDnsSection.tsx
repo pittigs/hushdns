@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { AlertCircle, Loader2, Network, Plus, Trash2 } from 'lucide-react';
 import { api, LocalDnsRecord, UnauthorizedError } from '../../api';
 import type { ShowToast } from '../admin/useToast';
-import { extractErrorMessage, isLikelyIpv6, isValidIpv4 } from './settingsUtils';
+import { isLikelyIpv6, isValidIpv4 } from './settingsUtils';
+import { describeApiError } from '../../errors';
 
 interface LocalDnsSectionProps {
   localRecords: LocalDnsRecord[];
@@ -72,7 +73,7 @@ export default function LocalDnsSection({
         onUnauthorized();
         return;
       }
-      const msg = extractErrorMessage(err, 'Lokaler DNS-Eintrag konnte nicht gespeichert werden.');
+      const msg = describeApiError(err, 'Lokaler DNS-Eintrag konnte nicht gespeichert werden.');
       setLocalDnsError(msg);
       showToast(msg, true);
     } finally {
@@ -91,7 +92,7 @@ export default function LocalDnsSection({
         onUnauthorized();
         return;
       }
-      showToast(extractErrorMessage(err, 'Eintrag konnte nicht gelöscht werden.'), true);
+      showToast(describeApiError(err, 'Eintrag konnte nicht gelöscht werden.'), true);
     } finally {
       setDeletingLocalId(null);
     }

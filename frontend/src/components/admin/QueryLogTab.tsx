@@ -21,7 +21,7 @@ export default function QueryLogTab({
   onStatusFilterChange,
   onRulesChanged,
   showToast,
-  handleApiError,
+  reportError,
 }: QueryLogTabProps) {
   const handleQuickRule = async (domain: string, ruleType: 'block' | 'allow') => {
     try {
@@ -33,7 +33,7 @@ export default function QueryLogTab({
           : `${domain} zur Whitelist hinzugefügt`
       );
     } catch (e) {
-      handleApiError(e);
+      reportError(e, 'Regel konnte nicht gespeichert werden.');
     }
   };
 

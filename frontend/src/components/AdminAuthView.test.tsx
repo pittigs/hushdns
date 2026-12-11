@@ -104,3 +104,21 @@ describe('AdminAuthView – login', () => {
     expect(onAuthenticated).toHaveBeenCalled();
   });
 });
+
+describe('AdminAuthView – server errors', () => {
+  it('does not claim a wrong password when the server is unreachable', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      })
+    );
+    renderView(true);
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText('Admin-Passwort'), 'pw');
+    await user.click(screen.getByRole('button', { name: 'Anmelden' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Anmeldung fehlgeschlagen: Server nicht erreichbar.'
+    );
+  });
+});

@@ -3,7 +3,8 @@ import { api, LocalDnsRecord, UnauthorizedError } from '../api';
 import type { ShowToast } from './admin/useToast';
 import LocalDnsSection from './settings/LocalDnsSection';
 import PasswordSection from './settings/PasswordSection';
-import { extractErrorMessage } from './settings/settingsUtils';
+import { describeApiError } from '../errors';
+import { ErrorBanner } from './admin/LoadState';
 import UpstreamSection from './settings/UpstreamSection';
 
 interface SettingsTabProps {
@@ -18,10 +19,12 @@ export default function SettingsTab({ onSaved, onUnauthorized, showToast }: Sett
   const [loadingUpstreams, setLoadingUpstreams] = useState(true);
   const [localRecords, setLocalRecords] = useState<LocalDnsRecord[]>([]);
   const [loadingLocalDns, setLoadingLocalDns] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadSettings = useCallback(async () => {
     setLoadingUpstreams(true);
     setLoadingLocalDns(true);
+    setLoadError(null);
     try {
       const [upstreamRes, localRes] = await Promise.all([api.getUpstreams(), api.getLocalDns()]);
       setUpstreams(upstreamRes.upstreams);
@@ -32,12 +35,12 @@ export default function SettingsTab({ onSaved, onUnauthorized, showToast }: Sett
         onUnauthorized();
         return;
       }
-      showToast(extractErrorMessage(err, 'Einstellungen konnten nicht geladen werden.'), true);
+      setLoadError(describeApiError(err, 'Einstellungen konnten nicht geladen werden.'));
     } finally {
       setLoadingUpstreams(false);
       setLoadingLocalDns(false);
     }
-  }, [onUnauthorized, showToast]);
+  }, [onUnauthorized]);
 
   useEffect(() => {
     void loadSettings();
@@ -45,26 +48,32 @@ export default function SettingsTab({ onSaved, onUnauthorized, showToast }: Sett
 
   return (
     <div className="space-y-6">
-      {/* Section 1: Upstream-DNS-Server */}
-      <UpstreamSection
-        upstreams={upstreams}
-        setUpstreams={setUpstreams}
-        savedUpstreams={savedUpstreams}
-        setSavedUpstreams={setSavedUpstreams}
-        loadingUpstreams={loadingUpstreams}
-        onSaved={onSaved}
-        onUnauthorized={onUnauthorized}
-        showToast={showToast}
-      />
+      {loadError ? (
+        <ErrorBanner message={loadError} onRetry={() => void loadSettings()} />
+      ) : (
+        <>
+          {/* Section 1: Upstream-DNS-Server */}
+          <UpstreamSection
+            upstreams={upstreams}
+            setUpstreams={setUpstreams}
+            savedUpstreams={savedUpstreams}
+            setSavedUpstreams={setSavedUpstreams}
+            loadingUpstreams={loadingUpstreams}
+            onSaved={onSaved}
+            onUnauthorized={onUnauthorized}
+            showToast={showToast}
+          />
 
-      {/* Section 2: Lokale DNS-Einträge */}
-      <LocalDnsSection
-        localRecords={localRecords}
-        setLocalRecords={setLocalRecords}
-        loadingLocalDns={loadingLocalDns}
-        onUnauthorized={onUnauthorized}
-        showToast={showToast}
-      />
+          {/* Section 2: Lokale DNS-Einträge */}
+          <LocalDnsSection
+            localRecords={localRecords}
+            setLocalRecords={setLocalRecords}
+            loadingLocalDns={loadingLocalDns}
+            onUnauthorized={onUnauthorized}
+            showToast={showToast}
+          />
+        </>
+      )}
 
       {/* Section 3: Admin-Passwort */}
       <PasswordSection onUnauthorized={onUnauthorized} />

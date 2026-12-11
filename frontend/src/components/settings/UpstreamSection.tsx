@@ -13,12 +13,8 @@ import {
 } from 'lucide-react';
 import { api, UnauthorizedError, UpstreamTestResult } from '../../api';
 import type { ShowToast } from '../admin/useToast';
-import {
-  extractErrorMessage,
-  getProtocolBadge,
-  UPSTREAM_PRESETS,
-  validateUpstreamUrl,
-} from './settingsUtils';
+import { getProtocolBadge, UPSTREAM_PRESETS, validateUpstreamUrl } from './settingsUtils';
+import { describeApiError } from '../../errors';
 
 interface UpstreamSectionProps {
   upstreams: string[];
@@ -112,7 +108,7 @@ export default function UpstreamSection({
           upstream,
           latency_ms: 0,
           answers: [],
-          error: extractErrorMessage(err, 'Verbindungstest fehlgeschlagen'),
+          error: describeApiError(err, 'Verbindungstest fehlgeschlagen'),
         },
       }));
     } finally {
@@ -138,7 +134,7 @@ export default function UpstreamSection({
         onUnauthorized();
         return;
       }
-      const msg = extractErrorMessage(err, 'Upstream-Server konnten nicht gespeichert werden.');
+      const msg = describeApiError(err, 'Upstream-Server konnten nicht gespeichert werden.');
       setUpstreamError(msg);
       showToast(msg, true);
     } finally {

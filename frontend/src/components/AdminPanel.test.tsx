@@ -122,3 +122,52 @@ describe('Bypass requests – MAC verification badge', () => {
     expect(screen.queryByText('MAC unverifiziert')).not.toBeInTheDocument();
   });
 });
+
+describe('Loading and error states', () => {
+  it('shows an error banner with retry when a tab fails to load', async () => {
+    let fail = true;
+    installAdminMocks({
+      '/api/rules': () => (fail ? { status: 500, body: 'db locked' } : { body: [] }),
+    });
+    const { user } = renderPanel();
+    await screen.findByText('DNS-Anfragen gesamt');
+    await openTab(user, /Regeln/);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Regeln konnten nicht geladen werden: db locked'
+    );
+    fail = false;
+    await user.click(screen.getByRole('button', { name: /Erneut versuchen/ }));
+    expect(await screen.findByText('Noch keine eigenen Regeln angelegt.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('shows a loading state until the dashboard data arrives', async () => {
+    installAdminMocks();
+    renderPanel();
+    expect(screen.getByText('Lade Dashboard…')).toBeInTheDocument();
+    expect(await screen.findByText('DNS-Anfragen gesamt')).toBeInTheDocument();
+  });
+
+  it('shows a toast with the rate limit message when an action gets 429', async () => {
+    installAdminMocks({ 'POST /api/rules': { status: 429, body: 'slow' } });
+    const { user } = renderPanel();
+    await screen.findByText('DNS-Anfragen gesamt');
+    await openTab(user, /Regeln/);
+    await user.type(await screen.findByPlaceholderText('z. B. ads.example.com'), 'x.com');
+    await user.click(screen.getByRole('button', { name: /Hinzufügen/ }));
+    expect(
+      await screen.findByText('Zu viele Anfragen. Bitte kurz warten und erneut versuchen.')
+    ).toBeInTheDocument();
+  });
+
+  it('shows an error banner in settings when loading fails, but keeps the password form', async () => {
+    installAdminMocks({ '/api/admin/upstreams': { status: 500, body: 'boom' } });
+    const { user } = renderPanel();
+    await screen.findByText('DNS-Anfragen gesamt');
+    await openTab(user, /Einstellungen/);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Einstellungen konnten nicht geladen werden: boom'
+    );
+    expect(screen.getByText('Admin-Passwort ändern')).toBeInTheDocument();
+  });
+});

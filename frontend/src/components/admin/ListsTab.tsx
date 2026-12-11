@@ -14,7 +14,7 @@ export default function ListsTab({
   reloadLists,
   reloadStats,
   showToast,
-  handleApiError,
+  reportError,
 }: ListsTabProps) {
   const [newListName, setNewListName] = useState('');
   const [newListUrl, setNewListUrl] = useState('');
@@ -32,8 +32,7 @@ export default function ListsTab({
       await reloadAll();
       showToast('Blockliste hinzugefügt & geladen');
     } catch (e) {
-      handleApiError(e);
-      showToast('Blockliste konnte nicht hinzugefügt werden', true);
+      reportError(e, 'Blockliste konnte nicht hinzugefügt werden');
     }
   };
 
@@ -43,7 +42,7 @@ export default function ListsTab({
       await reloadLists();
       showToast('Blockliste aktualisiert');
     } catch (e) {
-      handleApiError(e);
+      reportError(e, 'Blockliste konnte nicht aktualisiert werden.');
     }
   };
 
@@ -53,7 +52,7 @@ export default function ListsTab({
       await reloadAll();
       showToast('Blockliste gelöscht');
     } catch (e) {
-      handleApiError(e);
+      reportError(e, 'Blockliste konnte nicht gelöscht werden.');
     }
   };
 
@@ -64,7 +63,7 @@ export default function ListsTab({
       await reloadAll();
       showToast(res.message);
     } catch (e) {
-      handleApiError(e);
+      reportError(e, 'Blocklisten konnten nicht aktualisiert werden.');
     } finally {
       setRefreshing(false);
     }
@@ -111,6 +110,11 @@ export default function ListsTab({
       </form>
 
       <div className="space-y-3">
+        {lists.length === 0 && (
+          <p className="rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-8 text-center text-sm text-slate-500">
+            Noch keine Blocklisten hinzugefügt.
+          </p>
+        )}
         {lists.map((list) => (
           <div
             key={list.id}

@@ -19,7 +19,7 @@ export default function BypassesTab({
   knownClients,
   onChanged,
   showToast,
-  handleApiError,
+  reportError,
 }: BypassesTabProps) {
   const [approveDurations, setApproveDurations] = useState<Record<number, number>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -39,7 +39,7 @@ export default function BypassesTab({
       await onChanged();
       showToast(`Anfrage #${req.id} für ${mins} Min genehmigt`);
     } catch (e) {
-      handleApiError(e);
+      reportError(e, 'Anfrage konnte nicht genehmigt werden.');
     }
   };
 
@@ -49,7 +49,7 @@ export default function BypassesTab({
       await onChanged();
       showToast(`Anfrage #${req.id} abgelehnt`);
     } catch (e) {
-      handleApiError(e);
+      reportError(e, 'Anfrage konnte nicht abgelehnt werden.');
     }
   };
 
@@ -59,7 +59,7 @@ export default function BypassesTab({
       await onChanged();
       showToast('Freigabe sofort widerrufen');
     } catch (e) {
-      handleApiError(e);
+      reportError(e, 'Freigabe konnte nicht widerrufen werden.');
     }
   };
 
@@ -160,7 +160,7 @@ export default function BypassesTab({
         knownClients={knownClients}
         onCreated={onChanged}
         showToast={showToast}
-        handleApiError={handleApiError}
+        reportError={reportError}
       />
 
       {/* Active Bypasses Table */}

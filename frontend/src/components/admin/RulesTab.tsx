@@ -9,7 +9,7 @@ interface RulesTabProps extends AdminTabContext {
   onChanged: () => Promise<unknown>;
 }
 
-export default function RulesTab({ rules, onChanged, showToast, handleApiError }: RulesTabProps) {
+export default function RulesTab({ rules, onChanged, showToast, reportError }: RulesTabProps) {
   const [newRuleDomain, setNewRuleDomain] = useState('');
   const [newRuleType, setNewRuleType] = useState<'block' | 'allow'>('block');
 
@@ -22,8 +22,7 @@ export default function RulesTab({ rules, onChanged, showToast, handleApiError }
       await onChanged();
       showToast('Regel gespeichert');
     } catch (e) {
-      handleApiError(e);
-      showToast('Ungültige Domain', true);
+      reportError(e, 'Ungültige Domain');
     }
   };
 
@@ -33,7 +32,7 @@ export default function RulesTab({ rules, onChanged, showToast, handleApiError }
       await onChanged();
       showToast(`Regel für ${domain} entfernt`);
     } catch (e) {
-      handleApiError(e);
+      reportError(e, 'Regel konnte nicht entfernt werden.');
     }
   };
 

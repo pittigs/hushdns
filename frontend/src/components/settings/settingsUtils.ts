@@ -11,32 +11,6 @@ export const UPSTREAM_PRESETS: UpstreamPreset[] = [
   { label: 'Quad9 DoH', url: 'https://dns.quad9.net/dns-query' },
 ];
 
-export function extractErrorMessage(err: unknown, fallback: string): string {
-  if (!(err instanceof Error) || !err.message) return fallback;
-  try {
-    const parsed: unknown = JSON.parse(err.message);
-    if (
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      'error' in parsed &&
-      typeof (parsed as { error: unknown }).error === 'string'
-    ) {
-      return (parsed as { error: string }).error;
-    }
-    if (
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      'message' in parsed &&
-      typeof (parsed as { message: unknown }).message === 'string'
-    ) {
-      return (parsed as { message: string }).message;
-    }
-  } catch {
-    // Plain text error body
-  }
-  return err.message;
-}
-
 export function validateUpstreamUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) {

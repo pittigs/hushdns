@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Shield, Lock, ArrowLeft, KeyRound } from 'lucide-react';
-import { api, HttpError } from '../api';
+import { api, HttpError, UnauthorizedError } from '../api';
+import { describeApiError } from '../errors';
 
 interface AdminAuthViewProps {
   configured: boolean;
@@ -51,17 +52,17 @@ export default function AdminAuthView({
       if (status === 429) {
         setError('Zu viele Fehlversuche. Bitte in 15 Minuten erneut versuchen.');
       } else if (configured) {
-        setError('Falsches Admin-Passwort. Bitte erneut versuchen.');
+        setError(
+          err instanceof UnauthorizedError || status === 403
+            ? 'Falsches Admin-Passwort. Bitte erneut versuchen.'
+            : describeApiError(err, 'Anmeldung fehlgeschlagen.')
+        );
       } else if (status === 403) {
         setError('Ungültiger Einrichtungs-Token. Bitte den Token aus dem Server-Log prüfen.');
       } else if (status === 409) {
         setError('Das Admin-Passwort wurde bereits eingerichtet. Bitte neu laden und anmelden.');
       } else {
-        setError(
-          err instanceof Error && err.message
-            ? err.message
-            : 'Passwort konnte nicht eingerichtet werden.'
-        );
+        setError(describeApiError(err, 'Passwort konnte nicht eingerichtet werden.'));
       }
     } finally {
       setLoading(false);
@@ -154,7 +155,10 @@ export default function AdminAuthView({
           )}
 
           {error && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300">
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300"
+            >
               {error}
             </div>
           )}
@@ -165,11 +169,7 @@ export default function AdminAuthView({
             className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
           >
             <Shield className="h-4 w-4" />
-            {loading
-              ? 'Bitte warten…'
-              : configured
-                ? 'Anmelden'
-                : 'Passwort speichern & öffnen'}
+            {loading ? 'Bitte warten…' : configured ? 'Anmelden' : 'Passwort speichern & öffnen'}
           </button>
         </form>
 
