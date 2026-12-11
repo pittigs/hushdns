@@ -258,7 +258,7 @@ impl UpstreamResolver {
     }
 
     async fn query_doh(&self, url: &str, query_packet: &[u8]) -> Result<Vec<u8>> {
-        let resp = self
+        let mut resp = self
             .http_client
             .post(url)
             .header(CONTENT_TYPE, DNS_MESSAGE_MIME)
@@ -272,8 +272,30 @@ impl UpstreamResolver {
             return Err(anyhow!("DoH server returned HTTP {}", resp.status()));
         }
 
-        let bytes = resp.bytes().await.context("Failed reading DoH body")?;
-        Ok(bytes.to_vec())
+        // A DNS message is at most 65,535 bytes: refuse anything larger without
+        // buffering it (announced length first, then a capped streaming read).
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_DNS_MESSAGE_BYTES as u64)
+        {
+            return Err(anyhow!(
+                "DoH response body exceeds {MAX_DNS_MESSAGE_BYTES} bytes"
+            ));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.context("Failed reading DoH body")? {
+            if body.len() + chunk.len() > MAX_DNS_MESSAGE_BYTES {
+                return Err(anyhow!(
+                    "DoH response body exceeds {MAX_DNS_MESSAGE_BYTES} bytes"
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let question = sent_question(query_packet)?;
+        if !reply_matches(&body, None, &question) {
+            return Err(anyhow!("DoH reply does not match the query"));
+        }
+        Ok(body)
     }
 
     async fn query_doq(&self, host: &str, port: u16, query_packet: &[u8]) -> Result<Vec<u8>> {
@@ -358,6 +380,11 @@ impl UpstreamResolver {
             .context("DoQ read payload timeout")?
             .context("Failed to read DoQ response payload")?;
 
+        let question = sent_question(query_packet)?;
+        if !reply_matches(&resp_buf, None, &question) {
+            return Err(anyhow!("DoQ reply does not match the query"));
+        }
+
         // Restore original DNS Transaction ID
         if resp_buf.len() >= 2 {
             resp_buf[0] = orig_id[0];
@@ -368,6 +395,15 @@ impl UpstreamResolver {
     }
 
     async fn query_udp(&self, addr: SocketAddr, query_packet: &[u8]) -> Result<Vec<u8>> {
+        let question = sent_question(query_packet)?;
+        let client_id = [query_packet[0], query_packet[1]];
+        // Never forward the client-chosen transaction ID: a fresh random ID per
+        // attempt (plus the random source port) is what makes off-path reply
+        // spoofing hard. The reply is rewritten back to the client's ID.
+        let sent_id = random_id();
+        let mut payload = query_packet.to_vec();
+        payload[..2].copy_from_slice(&sent_id.to_be_bytes());
+
         let bind_addr = if addr.is_ipv6() {
             "[::]:0"
         } else {
@@ -376,12 +412,7 @@ impl UpstreamResolver {
         let socket = UdpSocket::bind(bind_addr).await?;
         // connect() makes the kernel drop datagrams from any other source address.
         socket.connect(addr).await?;
-        socket.send(query_packet).await?;
-
-        if query_packet.len() < 2 {
-            return Err(anyhow!("DNS query packet too short"));
-        }
-        let query_id = [query_packet[0], query_packet[1]];
+        socket.send(&payload).await?;
 
         let mut buf = vec![0u8; 4096];
         let deadline = tokio::time::Instant::now() + self.udp_timeout;
@@ -389,15 +420,52 @@ impl UpstreamResolver {
             let len = tokio::time::timeout_at(deadline, socket.recv(&mut buf))
                 .await
                 .context("UDP upstream timeout")??;
-            // Ignore replies whose transaction ID does not match (late answers
-            // to an earlier query or off-path spoofing attempts).
-            if len >= 2 && buf[..2] == query_id {
+            // Ignore anything that is not a response to exactly this query
+            // (late answers to an earlier query or spoofing attempts) and keep
+            // waiting until the deadline.
+            if reply_matches(&buf[..len], Some(sent_id), &question) {
                 buf.truncate(len);
+                buf[..2].copy_from_slice(&client_id);
                 return Ok(buf);
             }
-            debug!("Ignoring UDP reply with mismatched ID from {}", addr);
+            debug!("Ignoring non-matching UDP reply from {}", addr);
         }
     }
+}
+
+/// Largest possible DNS message (16-bit length on TCP/DoQ).
+const MAX_DNS_MESSAGE_BYTES: usize = 65_535;
+
+/// Random 16-bit transaction ID from hickory's CSPRNG-backed `Message::query()`
+/// (avoids pulling in an RNG crate just for this).
+fn random_id() -> u16 {
+    Message::query().metadata.id
+}
+
+/// The (single) question of an outgoing query.
+fn sent_question(query_packet: &[u8]) -> Result<Query> {
+    if query_packet.len() < 12 {
+        return Err(anyhow!("DNS query packet too short"));
+    }
+    let msg = Message::from_vec(query_packet).context("Unparseable DNS query")?;
+    match msg.queries.as_slice() {
+        [q] => Ok(q.clone()),
+        _ => Err(anyhow!("DNS query must carry exactly one question")),
+    }
+}
+
+/// Whether `reply` answers our query: QR=1, the expected ID (if given) and the
+/// same question (name case-insensitively, type and class).
+fn reply_matches(reply: &[u8], expected_id: Option<u16>, question: &Query) -> bool {
+    let Ok(msg) = Message::from_vec(reply) else {
+        return false;
+    };
+    msg.metadata.message_type == MessageType::Response
+        && expected_id.is_none_or(|id| msg.metadata.id == id)
+        && matches!(msg.queries.as_slice(), [q]
+            if q.name() == question.name() // hickory's Name equality ignores case
+                && q.query_type() == question.query_type()
+                && q.query_class() == question.query_class())
 }
 
 /// HTTP client for DoH, tuned so that one warm connection per upstream is
@@ -581,7 +649,7 @@ mod tests {
         assert_eq!(answers, vec!["93.184.216.34".to_string()]);
     }
 
-    use crate::test_support::{query_packet, Behavior, FakeUpstream};
+    use crate::test_support::{query_packet, Behavior, FakeUpstream, Spoof};
 
     fn resolver_for(ups: &[&FakeUpstream]) -> UpstreamResolver {
         let urls: Vec<String> = ups.iter().map(|u| u.url()).collect();
@@ -701,6 +769,96 @@ mod tests {
         assert_eq!(msg.answers[0].data.to_string(), "9.9.9.9");
     }
 
+    async fn resolve_a(r: &UpstreamResolver, id: u16) -> Message {
+        let (resp, _) = r
+            .resolve(&query_packet("x.example.", RecordType::A, id))
+            .await
+            .unwrap();
+        Message::from_vec(&resp).unwrap()
+    }
+
+    #[tokio::test]
+    async fn udp_upstream_sees_random_id_not_the_clients() {
+        let up = FakeUpstream::start(Behavior::answer([1, 2, 3, 4], 60)).await;
+        let r = resolver_for(&[&up]);
+        for _ in 0..4 {
+            assert_eq!(resolve_a(&r, 0x4242).await.metadata.id, 0x4242);
+        }
+        let ids: Vec<u16> = up.received().iter().map(|m| m.metadata.id).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(ids.iter().any(|&id| id != 0x4242), "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn udp_forged_replies_are_ignored() {
+        for spoof in [
+            Spoof::Id(0x4242), // attacker knows/chose the client's ID
+            Spoof::NotResponse,
+            Spoof::WrongName,
+            Spoof::WrongType,
+        ] {
+            let up = FakeUpstream::start(Behavior::SpoofThenAnswer {
+                spoof,
+                ip: Ipv4Addr::new(9, 9, 9, 9),
+            })
+            .await;
+            let r = resolver_for(&[&up]);
+            let msg = resolve_a(&r, 0x4242).await;
+            assert_eq!(msg.metadata.id, 0x4242, "{spoof:?}");
+            assert_eq!(msg.answers[0].data.to_string(), "9.9.9.9", "{spoof:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_question_match_ignores_name_case() {
+        fn upper(req: &Message) -> Vec<u8> {
+            let mut m = req.clone();
+            let name = m.queries[0].name().to_ascii().to_uppercase();
+            m.queries[0].set_name(Name::from_ascii(&name).unwrap());
+            crate::test_support::response(&m, ResponseCode::NoError, Some([7, 7, 7, 7].into()), 60)
+        }
+        let up = FakeUpstream::start(Behavior::Custom(upper)).await;
+        let r = resolver_for(&[&up]);
+        assert_eq!(
+            resolve_a(&r, 1).await.answers[0].data.to_string(),
+            "7.7.7.7"
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_only_forged_replies_time_out() {
+        fn wrong_name(req: &Message) -> Vec<u8> {
+            let mut m = req.clone();
+            m.queries[0].set_name(Name::from_ascii("evil.example.").unwrap());
+            crate::test_support::response(&m, ResponseCode::NoError, Some([6, 6, 6, 6].into()), 60)
+        }
+        let up = FakeUpstream::start(Behavior::Custom(wrong_name)).await;
+        let r = resolver_for(&[&up]);
+        let err = r
+            .resolve(&query_packet("x.example.", RecordType::A, 1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timeout"), "{err}");
+    }
+
+    #[test]
+    fn reply_matching_rules() {
+        let q = Query::query(Name::from_ascii("x.example.").unwrap(), RecordType::A);
+        let mut req = Message::new(5, MessageType::Query, OpCode::Query);
+        req.add_query(q.clone());
+        let ok = crate::test_support::response(&req, ResponseCode::NoError, None, 0);
+        assert!(reply_matches(&ok, Some(5), &q));
+        assert!(reply_matches(&ok, None, &q));
+        assert!(!reply_matches(&ok, Some(6), &q));
+        assert!(!reply_matches(&req.to_vec().unwrap(), Some(5), &q), "QR=0");
+        let mut other_class = q.clone();
+        other_class.set_query_class(hickory_proto::rr::DNSClass::CH);
+        assert!(!reply_matches(&ok, Some(5), &other_class));
+        let empty = Message::new(5, MessageType::Response, OpCode::Query);
+        assert!(!reply_matches(&empty.to_vec().unwrap(), Some(5), &q));
+        assert!(!reply_matches(&[0, 5], Some(5), &q));
+    }
+
     /// Minimal HTTP/1.1 DoH responder that counts accepted TCP connections.
     async fn spawn_counting_doh_server() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -749,6 +907,9 @@ mod tests {
                             hickory_proto::op::OpCode::Query,
                         );
                         resp.metadata.response_code = ResponseCode::NoError;
+                        for q in &req.queries {
+                            resp.add_query(q.clone());
+                        }
                         let body = resp.to_vec().unwrap();
                         let head = format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: {}\r\n\r\n",
@@ -764,6 +925,62 @@ mod tests {
             }
         });
         (addr, conns)
+    }
+
+    /// One-shot HTTP/1.1 server answering a single request with `body`;
+    /// without `content_length` the body is delimited by closing the connection.
+    async fn spawn_raw_doh(body: Vec<u8>, with_length: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let len = if with_length {
+                format!("content-length: {}\r\n", body.len())
+            } else {
+                "connection: close\r\n".to_string()
+            };
+            let head =
+                format!("HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\n{len}\r\n");
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+        });
+        format!("http://{addr}/dns-query")
+    }
+
+    fn doh_resolver() -> UpstreamResolver {
+        UpstreamResolver::new(&["udp://127.0.0.1:9".to_string()]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn doh_reply_with_wrong_question_is_rejected() {
+        let mut other = Message::new(1, MessageType::Query, OpCode::Query);
+        other.add_query(Query::query(
+            Name::from_ascii("evil.example.").unwrap(),
+            RecordType::A,
+        ));
+        let body = crate::test_support::response(&other, ResponseCode::NoError, None, 0);
+        let url = spawn_raw_doh(body, true).await;
+        let err = doh_resolver()
+            .query_doh(&url, &query_packet("x.example.", RecordType::A, 1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn doh_oversized_body_is_rejected() {
+        for with_length in [true, false] {
+            let url = spawn_raw_doh(vec![0u8; MAX_DNS_MESSAGE_BYTES + 1], with_length).await;
+            let err = doh_resolver()
+                .query_doh(&url, &query_packet("x.example.", RecordType::A, 1))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("exceeds"), "{with_length}: {err}");
+        }
     }
 
     #[tokio::test]

@@ -28,6 +28,24 @@ pub(crate) enum Behavior {
     /// First send a reply with a wrong transaction ID (spoof attempt), then a
     /// proper `A` answer.
     WrongIdThenAnswer { ip: Ipv4Addr },
+    /// First send a forged reply (see [`Spoof`]) for `6.6.6.6`, then the
+    /// proper `A` answer for `ip` 50 ms later.
+    SpoofThenAnswer { spoof: Spoof, ip: Ipv4Addr },
+    /// Reply with whatever the function builds from the request.
+    Custom(fn(&Message) -> Vec<u8>),
+}
+
+/// Kinds of forged replies an attacker might race against the real one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Spoof {
+    /// Uses the given transaction ID (e.g. the one the *client* chose).
+    Id(u16),
+    /// Correct ID and question, but QR=0 (a query, not a response).
+    NotResponse,
+    /// Correct ID, but answers a different name.
+    WrongName,
+    /// Correct ID and name, but a different record type.
+    WrongType,
 }
 
 impl Behavior {
@@ -52,6 +70,7 @@ impl Behavior {
 pub(crate) struct FakeUpstream {
     pub(crate) addr: SocketAddr,
     queries: Arc<AtomicUsize>,
+    received: Arc<Mutex<Vec<Message>>>,
     behavior: Arc<Mutex<Behavior>>,
     task: JoinHandle<()>,
 }
@@ -61,9 +80,10 @@ impl FakeUpstream {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = socket.local_addr().unwrap();
         let queries = Arc::new(AtomicUsize::new(0));
+        let received = Arc::new(Mutex::new(Vec::new()));
         let behavior = Arc::new(Mutex::new(behavior));
 
-        let (q, b) = (queries.clone(), behavior.clone());
+        let (q, r, b) = (queries.clone(), received.clone(), behavior.clone());
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             loop {
@@ -74,6 +94,7 @@ impl FakeUpstream {
                 let Ok(req) = Message::from_vec(&buf[..len]) else {
                     continue;
                 };
+                r.lock().push(req.clone());
                 let behavior = b.lock().clone();
                 let sock = socket.clone();
                 // One task per query so a delayed answer never blocks others.
@@ -103,6 +124,15 @@ impl FakeUpstream {
                             let resp = response(&req, ResponseCode::NoError, Some(ip), 60);
                             let _ = sock.send_to(&resp, peer).await;
                         }
+                        Behavior::SpoofThenAnswer { spoof, ip } => {
+                            let _ = sock.send_to(&spoofed(&req, spoof), peer).await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let resp = response(&req, ResponseCode::NoError, Some(ip), 60);
+                            let _ = sock.send_to(&resp, peer).await;
+                        }
+                        Behavior::Custom(build) => {
+                            let _ = sock.send_to(&build(&req), peer).await;
+                        }
                     }
                 });
             }
@@ -111,6 +141,7 @@ impl FakeUpstream {
         Self {
             addr,
             queries,
+            received,
             behavior,
             task,
         }
@@ -125,6 +156,11 @@ impl FakeUpstream {
         self.queries.load(Ordering::SeqCst)
     }
 
+    /// Every query received so far, in arrival order.
+    pub(crate) fn received(&self) -> Vec<Message> {
+        self.received.lock().clone()
+    }
+
     pub(crate) fn set_behavior(&self, behavior: Behavior) {
         *self.behavior.lock() = behavior;
     }
@@ -136,7 +172,32 @@ impl Drop for FakeUpstream {
     }
 }
 
-fn response(req: &Message, code: ResponseCode, ip: Option<Ipv4Addr>, ttl: u32) -> Vec<u8> {
+fn spoofed(req: &Message, spoof: Spoof) -> Vec<u8> {
+    let evil = Some(Ipv4Addr::new(6, 6, 6, 6));
+    let mut forged = req.clone();
+    match spoof {
+        Spoof::Id(id) => forged.metadata.id = id,
+        Spoof::NotResponse => {
+            let mut bytes = response(req, ResponseCode::NoError, evil, 60);
+            bytes[2] &= 0x7F; // clear QR
+            return bytes;
+        }
+        Spoof::WrongName => {
+            forged.queries[0].set_name(Name::from_ascii("evil.example.").unwrap());
+        }
+        Spoof::WrongType => {
+            forged.queries[0].set_query_type(RecordType::TXT);
+        }
+    }
+    response(&forged, ResponseCode::NoError, evil, 60)
+}
+
+pub(crate) fn response(
+    req: &Message,
+    code: ResponseCode,
+    ip: Option<Ipv4Addr>,
+    ttl: u32,
+) -> Vec<u8> {
     let mut resp = Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
     resp.metadata.recursion_desired = req.metadata.recursion_desired;
     resp.metadata.recursion_available = true;

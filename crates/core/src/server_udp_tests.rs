@@ -460,3 +460,246 @@ async fn race_mode_uses_fastest_upstream_and_is_off_by_default() {
     assert_eq!(first_a(&cached).as_deref(), Some("2.2.2.2"));
     assert_eq!((slow.queries(), fast.queries()), (2, 1));
 }
+
+// --- What may enter the shared cache ---------------------------------------
+
+fn soa_record(ttl: u32, minimum: u32) -> Record {
+    use hickory_proto::rr::rdata::SOA;
+    use hickory_proto::rr::Name;
+    let zone = Name::from_ascii("example.").unwrap();
+    Record::from_rdata(
+        zone.clone(),
+        ttl,
+        RData::SOA(SOA::new(
+            zone.clone(),
+            Name::from_ascii("hostmaster.example.").unwrap(),
+            1,
+            3600,
+            600,
+            86400,
+            minimum,
+        )),
+    )
+}
+
+fn truncated(req: &Message) -> Vec<u8> {
+    let mut m = Message::from_vec(&crate::test_support::response(
+        req,
+        ResponseCode::NoError,
+        Some([1, 1, 1, 1].into()),
+        300,
+    ))
+    .unwrap();
+    m.metadata.truncation = true;
+    m.to_vec().unwrap()
+}
+
+fn nodata_with_soa(req: &Message) -> Vec<u8> {
+    let mut m = Message::from_vec(&crate::test_support::response(
+        req,
+        ResponseCode::NoError,
+        None,
+        0,
+    ))
+    .unwrap();
+    m.add_authority(soa_record(300, 120));
+    m.to_vec().unwrap()
+}
+
+fn nxdomain_with_soa(req: &Message) -> Vec<u8> {
+    let mut m = Message::from_vec(&crate::test_support::response(
+        req,
+        ResponseCode::NXDomain,
+        None,
+        0,
+    ))
+    .unwrap();
+    m.add_authority(soa_record(90, 900));
+    m.to_vec().unwrap()
+}
+
+fn packet_with(domain: &str, id: u16, edit: impl FnOnce(&mut Message)) -> Vec<u8> {
+    let mut m = Message::from_vec(&query_packet(domain, RecordType::A, id)).unwrap();
+    edit(&mut m);
+    m.to_vec().unwrap()
+}
+
+#[tokio::test]
+async fn truncated_reply_is_not_cached() {
+    let up = FakeUpstream::start(Behavior::Custom(truncated)).await;
+    let ts = TestServer::start(&[&up]).await;
+    let resp = ts.query("big.example.", 1).await;
+    assert!(resp.metadata.truncation, "TC=1 is passed to the client");
+    ts.query("big.example.", 2).await;
+    assert_eq!(up.queries(), 2);
+    assert_eq!(ts.server.cache().entry_count().await, 0);
+}
+
+#[tokio::test]
+async fn rd0_cd1_and_non_in_queries_bypass_the_cache() {
+    let up = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 300)).await;
+    let ts = TestServer::start(&[&up]).await;
+
+    let rd0 = packet_with("shape.example.", 1, |m| {
+        m.metadata.recursion_desired = false
+    });
+    let cd1 = packet_with("shape.example.", 2, |m| m.metadata.checking_disabled = true);
+    let chaos = packet_with("shape.example.", 3, |m| {
+        m.queries[0].set_query_class(DNSClass::CH);
+    });
+    for pkt in [&rd0, &cd1, &chaos] {
+        udp_exchange(ts.addr, pkt).await;
+    }
+    assert_eq!(up.queries(), 3);
+    assert_eq!(ts.server.cache().entry_count().await, 0, "nothing cached");
+
+    // A normal query populates the cache; the shaped queries still bypass it.
+    ts.query("shape.example.", 4).await;
+    assert_eq!(ts.server.cache().entry_count().await, 1);
+    for pkt in [&rd0, &cd1, &chaos] {
+        udp_exchange(ts.addr, pkt).await;
+    }
+    assert_eq!(
+        up.queries(),
+        7,
+        "shaped queries are never served from cache"
+    );
+    ts.query("shape.example.", 5).await;
+    assert_eq!(up.queries(), 7, "normal query is a cache hit");
+}
+
+#[tokio::test]
+async fn nodata_ttl_comes_from_soa() {
+    let up = FakeUpstream::start(Behavior::Custom(nodata_with_soa)).await;
+    let ts = TestServer::start(&[&up]).await;
+    let resp = ts.query("nodata.example.", 1).await;
+    assert!(resp.answers.is_empty());
+    let hit = ts
+        .server
+        .cache()
+        .lookup("nodata.example:A", 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        hit.ttl,
+        Duration::from_secs(120),
+        "min(SOA TTL 300, MINIMUM 120)"
+    );
+
+    // Without SOA: the default negative TTL.
+    up.set_behavior(Behavior::Rcode(ResponseCode::NoError));
+    ts.query("nosoa.example.", 3).await;
+    let hit = ts
+        .server
+        .cache()
+        .lookup("nosoa.example:A", 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        hit.ttl,
+        Duration::from_secs(DEFAULT_NEGATIVE_TTL_SECS as u64)
+    );
+}
+
+#[tokio::test]
+async fn nxdomain_with_soa_is_negatively_cached() {
+    let up = FakeUpstream::start(Behavior::Custom(nxdomain_with_soa)).await;
+    let ts = TestServer::start(&[&up]).await;
+    let resp = ts.query("nx.example.", 1).await;
+    assert_eq!(resp.metadata.response_code, ResponseCode::NXDomain);
+    let again = ts.query("nx.example.", 2).await;
+    assert_eq!(again.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(again.metadata.id, 2);
+    assert_eq!(up.queries(), 1);
+    let hit = ts.server.cache().lookup("nx.example:A", 3).await.unwrap();
+    assert_eq!(
+        hit.ttl,
+        Duration::from_secs(90),
+        "min(SOA TTL 90, MINIMUM 900)"
+    );
+}
+
+#[tokio::test]
+async fn refresh_query_is_normalized_not_the_clients_packet() {
+    use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
+    let up = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 1)).await;
+    let ts = stale_server(&up).await;
+
+    let client_pkt = |id| {
+        packet_with("NoRm.Example.", id, |m| {
+            let mut edns = Edns::new();
+            edns.set_max_payload(4096);
+            edns.set_dnssec_ok(true);
+            edns.options_mut()
+                .insert(EdnsOption::Subnet(ClientSubnet::new(
+                    [192, 168, 1, 0].into(),
+                    24,
+                    0,
+                )));
+            m.set_edns(edns);
+        })
+    };
+    udp_exchange(ts.addr, &client_pkt(0x7777)).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await; // expired
+    udp_exchange(ts.addr, &client_pkt(0x7777)).await; // stale + refresh
+    assert!(wait_until(Duration::from_secs(2), || up.queries() == 2).await);
+
+    let refresh = &up.received()[1];
+    assert_eq!(refresh.metadata.message_type, MessageType::Query);
+    assert!(refresh.metadata.recursion_desired);
+    assert!(!refresh.metadata.checking_disabled);
+    assert_eq!(refresh.queries.len(), 1);
+    let q = &refresh.queries[0];
+    assert_eq!(q.name().to_ascii(), "norm.example.");
+    assert_eq!(q.query_type(), RecordType::A);
+    assert_eq!(q.query_class(), DNSClass::IN);
+    let edns = refresh.edns.as_ref().expect("plain EDNS(0)");
+    assert!(!edns.flags().dnssec_ok, "client DO bit not copied");
+    assert_eq!(edns.max_payload(), REFRESH_EDNS_PAYLOAD);
+    assert!(
+        edns.options().options.is_empty(),
+        "client options not copied"
+    );
+}
+
+#[test]
+fn cache_action_rules() {
+    let q = Query::query(
+        hickory_proto::rr::Name::from_ascii("x.example.").unwrap(),
+        RecordType::A,
+    );
+    let mut req = Message::new(1, MessageType::Query, OpCode::Query);
+    req.add_query(q);
+    let parse = |b: Vec<u8>| Message::from_vec(&b).unwrap();
+
+    let ok = parse(crate::test_support::response(
+        &req,
+        ResponseCode::NoError,
+        Some([1, 1, 1, 1].into()),
+        42,
+    ));
+    assert_eq!(cache_action(&ok), CacheAction::Insert(42));
+    assert_eq!(cache_action(&parse(truncated(&req))), CacheAction::Skip);
+    assert_eq!(
+        cache_action(&parse(nodata_with_soa(&req))),
+        CacheAction::Insert(120)
+    );
+    assert_eq!(
+        cache_action(&parse(nxdomain_with_soa(&req))),
+        CacheAction::Insert(90)
+    );
+    let nx = parse(crate::test_support::response(
+        &req,
+        ResponseCode::NXDomain,
+        None,
+        0,
+    ));
+    assert_eq!(cache_action(&nx), CacheAction::Remove);
+    let sf = parse(crate::test_support::response(
+        &req,
+        ResponseCode::ServFail,
+        None,
+        0,
+    ));
+    assert_eq!(cache_action(&sf), CacheAction::Skip);
+}

@@ -12,8 +12,21 @@ pub const MAX_TTL_SECS: u32 = 3600;
 /// How long expired entries are kept for serve-stale by default (RFC 8767
 /// suggests 1-3 days).
 pub const DEFAULT_STALE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// Upper bound for the serve-stale window; larger values are clamped.
+pub const MAX_STALE_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// TTL written into stale answers (RFC 8767 section 4 recommends 30 s).
 pub const STALE_ANSWER_TTL_SECS: u32 = 30;
+
+/// Replies larger than this are forwarded but never cached. Typical answers
+/// are well under 1 KiB; big ones (huge TXT/DNSKEY sets) are rare and would
+/// otherwise dominate memory, especially with 24 h serve-stale retention.
+pub const MAX_CACHEABLE_RESPONSE_BYTES: usize = 8 * 1024;
+/// Default total memory budget for cached replies (keys + packets + a fixed
+/// per-entry overhead). Sized for a Raspberry Pi.
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+/// Rough per-entry bookkeeping cost (struct, Arc, moka node) added to the
+/// key and packet length when weighing an entry.
+const ENTRY_OVERHEAD_BYTES: u64 = 128;
 
 #[derive(Clone, Debug)]
 pub struct CachedResponse {
@@ -75,9 +88,15 @@ pub enum CacheLookup {
     Miss,
 }
 
-/// TTL cache of raw upstream replies, bounded by entry count. With serve-stale
-/// on, expired entries stay until the stale window passes; they count toward
-/// the same capacity, so stale retention never grows memory beyond it.
+/// TTL cache of raw upstream replies, bounded both by entry count and by a
+/// total byte budget. With serve-stale on, expired entries stay until the
+/// stale window passes; they count toward the same limits, so stale retention
+/// never grows memory beyond them.
+///
+/// Both limits are enforced through one moka weigher: each entry weighs
+/// `max(approx. bytes, max_bytes / max_entries)` against a capacity of
+/// `max_bytes`, so neither more than `max_entries` entries nor more than
+/// `max_bytes` bytes fit.
 pub struct DnsCache {
     inner: Cache<String, CachedResponse>,
     min_ttl_secs: AtomicU32,
@@ -86,9 +105,23 @@ pub struct DnsCache {
 }
 
 impl DnsCache {
-    pub fn new(max_capacity: u64) -> Self {
+    /// Cache holding at most `max_entries` entries within the default byte
+    /// budget [`DEFAULT_MAX_CACHE_BYTES`].
+    pub fn new(max_entries: u64) -> Self {
+        Self::with_limits(max_entries, DEFAULT_MAX_CACHE_BYTES)
+    }
+
+    /// Cache holding at most `max_entries` entries and about `max_bytes`
+    /// bytes of keys and packets (see the type docs).
+    pub fn with_limits(max_entries: u64, max_bytes: u64) -> Self {
+        let max_bytes = max_bytes.clamp(1, u32::MAX as u64);
+        let min_weight = (max_bytes / max_entries.max(1)).max(1);
         let inner = Cache::builder()
-            .max_capacity(max_capacity)
+            .max_capacity(max_bytes)
+            .weigher(move |key: &String, value: &CachedResponse| -> u32 {
+                let bytes = key.len() as u64 + value.raw_packet.len() as u64 + ENTRY_OVERHEAD_BYTES;
+                bytes.max(min_weight).min(u32::MAX as u64) as u32
+            })
             .expire_after(DnsExpiry)
             .build();
         Self {
@@ -116,10 +149,11 @@ impl DnsCache {
     }
 
     /// How long past expiry an entry may still be served stale (default
-    /// [`DEFAULT_STALE_WINDOW`]). Applies to entries inserted afterwards.
+    /// [`DEFAULT_STALE_WINDOW`], at most [`MAX_STALE_WINDOW`]). Applies to
+    /// entries inserted afterwards.
     pub fn set_stale_window(&self, window: Duration) {
         self.stale_window_secs
-            .store(window.as_secs(), Ordering::Relaxed);
+            .store(window.min(MAX_STALE_WINDOW).as_secs(), Ordering::Relaxed);
     }
 
     /// Fresh hit, stale hit (serve-stale on and entry within the stale window)
@@ -167,12 +201,18 @@ impl DnsCache {
     }
 
     /// Insert a raw DNS response packet with a clamped TTL (between the
-    /// configured minimum, default 5s, and 3600s).
+    /// configured minimum, default 5s, and 3600s). Packets larger than
+    /// [`MAX_CACHEABLE_RESPONSE_BYTES`] are ignored.
     pub async fn insert(&self, key: String, raw_packet: Vec<u8>, ttl_secs: u32) {
+        if raw_packet.len() > MAX_CACHEABLE_RESPONSE_BYTES {
+            return;
+        }
         let min = self.min_ttl_secs.load(Ordering::Relaxed);
         let ttl = Duration::from_secs(ttl_secs.clamp(min, MAX_TTL_SECS) as u64);
         let retain = if self.serve_stale_enabled() {
-            ttl + Duration::from_secs(self.stale_window_secs.load(Ordering::Relaxed))
+            ttl.saturating_add(Duration::from_secs(
+                self.stale_window_secs.load(Ordering::Relaxed),
+            ))
         } else {
             ttl
         };
@@ -193,6 +233,12 @@ impl DnsCache {
     pub async fn entry_count(&self) -> u64 {
         self.inner.run_pending_tasks().await;
         self.inner.entry_count()
+    }
+
+    /// Approximate bytes held (sum of entry weights, see the type docs).
+    pub async fn weighted_size(&self) -> u64 {
+        self.inner.run_pending_tasks().await;
+        self.inner.weighted_size()
     }
 }
 
@@ -406,6 +452,54 @@ mod tests {
             c.insert(format!("k{i}"), a_response(1), 1).await;
         }
         assert!(c.entry_count().await <= 10);
+    }
+
+    #[tokio::test]
+    async fn oversized_response_is_not_cached() {
+        let c = DnsCache::new(100);
+        c.insert("big".into(), vec![0; MAX_CACHEABLE_RESPONSE_BYTES + 1], 60)
+            .await;
+        c.insert("max".into(), vec![0; MAX_CACHEABLE_RESPONSE_BYTES], 60)
+            .await;
+        assert!(c.get("big", 1).await.is_none());
+        assert!(c.get("max", 1).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn byte_budget_bounds_memory() {
+        let budget = 64 * 1024;
+        let c = DnsCache::with_limits(10_000, budget);
+        for i in 0..200 {
+            c.insert(format!("k{i}"), vec![0; 4096], 60).await;
+        }
+        assert!(c.weighted_size().await <= budget);
+        let n = c.entry_count().await;
+        assert!(n > 0 && n <= 16, "{n} entries of ~4 KiB in 64 KiB");
+    }
+
+    #[tokio::test]
+    async fn entry_cap_still_applies_to_small_entries() {
+        let c = DnsCache::with_limits(10, 1024 * 1024);
+        for i in 0..200 {
+            c.insert(format!("k{i}"), vec![0, 0], 60).await;
+        }
+        let n = c.entry_count().await;
+        assert!(n > 0 && n <= 10, "{n}");
+    }
+
+    #[tokio::test]
+    async fn huge_stale_window_is_clamped_and_does_not_panic() {
+        let c = DnsCache::new(100);
+        c.set_stale_window(Duration::from_secs(u64::MAX));
+        assert_eq!(
+            c.stale_window_secs.load(Ordering::Relaxed),
+            MAX_STALE_WINDOW.as_secs()
+        );
+        c.insert("k".into(), a_response(60), 60).await;
+        assert!(c.get("k", 1).await.is_some());
+        c.set_stale_window(Duration::MAX);
+        c.insert("k2".into(), a_response(60), 60).await;
+        assert!(c.get("k2", 1).await.is_some());
     }
 
     #[tokio::test]
