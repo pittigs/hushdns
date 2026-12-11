@@ -1,5 +1,19 @@
 # syntax=docker/dockerfile:1
 
+# ------------------------------------------------------------------------------
+# Base image pinning (roadmap 3k)
+# Builder and runtime deliberately use the SAME Alpine release:
+#   * The binary is linked against the builder's musl and libgcc (unwinding);
+#     running it on an older runtime release (previously 3.20, EOL since
+#     2026-04) risks ABI/symbol mismatches and ships unpatched packages.
+#   * One release = one set of security updates to track.
+# Pinned by patch tag AND multi-arch index digest so builds are reproducible
+# and cannot silently change underneath us. Bump both together (Dependabot's
+# "docker" ecosystem, see .github/dependabot.yml, proposes the updates).
+# Alpine 3.24 ships rust/cargo 1.96 for amd64, arm64 and armv7.
+# ------------------------------------------------------------------------------
+ARG ALPINE_IMAGE=alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+
 # ==============================================================================
 # Stage 1: Frontend Builder (runs natively on build host for maximum speed)
 # ==============================================================================
@@ -17,7 +31,7 @@ RUN npm run build
 # Note: Official rust:alpine images omit linux/arm/v7; Alpine 3.24 ships Rust
 # 1.96+ natively across amd64, arm64, and armv7 with musl-dev & gcc.
 # ==============================================================================
-FROM alpine:3.24 AS backend-builder
+FROM ${ALPINE_IMAGE} AS backend-builder
 RUN apk add --no-cache rust cargo build-base musl-dev
 
 WORKDIR /app
@@ -37,7 +51,7 @@ RUN cargo build --release --locked --bin dns-blocker && \
 # ==============================================================================
 # Stage 3: Minimal Alpine Runtime Image
 # ==============================================================================
-FROM alpine:3.20 AS runtime
+FROM ${ALPINE_IMAGE} AS runtime
 RUN apk add --no-cache ca-certificates tzdata libgcc && \
     mkdir -p /data
 
