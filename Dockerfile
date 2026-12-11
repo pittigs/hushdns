@@ -17,7 +17,7 @@ ARG ALPINE_IMAGE=alpine:3.24.4@sha256:f59abe656b692d901e184be3445e08478660210859
 # ==============================================================================
 # Stage 1: Frontend Builder (runs natively on build host for maximum speed)
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM node:20-alpine AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
 WORKDIR /app/frontend
 
 COPY frontend/package*.json ./

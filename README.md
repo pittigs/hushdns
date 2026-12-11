@@ -85,7 +85,7 @@ tar -xzf dns-blocker-<version>-<target>.tar.gz
 ./dns-blocker --dns-port 5335 --web-port 8080
 ```
 
-Oder lokal aus dem Quellcode bauen (Voraussetzungen: Node.js 20+ & Rust-Toolchain):
+Oder lokal aus dem Quellcode bauen (Voraussetzungen: Node.js 22 LTS & Rust-Toolchain):
 
 ```bash
 cd frontend && npm ci && npm run build && cd ..
