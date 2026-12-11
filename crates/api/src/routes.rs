@@ -40,6 +40,9 @@ pub struct AppState {
     pub login_throttle: Arc<LoginThrottle>,
     /// Per-IP request rate limit for the public bypass-request endpoint.
     pub bypass_request_limiter: Arc<RateLimiter>,
+    /// Honour X-Forwarded-For / X-Real-IP from a loopback peer
+    /// (`--trust-proxy-headers` / `DNS_TRUST_PROXY_HEADERS`). Default false.
+    pub trust_proxy_headers: bool,
     /// One-time first-run setup token; `None` inside once a password exists.
     pub setup_token: Arc<SetupToken>,
 }
@@ -337,8 +340,14 @@ fn non_empty(value: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
-    if peer.ip().is_loopback() {
+/// Client IP used for throttling, rate limits and bypass matching.
+///
+/// `X-Forwarded-For` / `X-Real-IP` are honoured only when the operator
+/// enabled `--trust-proxy-headers` AND the TCP peer is loopback (a local
+/// reverse proxy). Otherwise any local process could spoof its address and
+/// sidestep the login throttle and per-IP limits.
+fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr, trust_proxy_headers: bool) -> String {
+    if trust_proxy_headers && peer.ip().is_loopback() {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(first) = xff.split(',').next() {
                 if let Ok(ip) = first.trim().parse::<IpAddr>() {
@@ -426,7 +435,7 @@ async fn auth_setup(
     headers: HeaderMap,
     Json(payload): Json<AuthSetupPayload>,
 ) -> Result<Response, AppError> {
-    let throttle_key = extract_client_ip(&headers, peer);
+    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
     let now = std::time::Instant::now();
     if !state.login_throttle.is_allowed(&throttle_key, now) {
         return Err(StatusCode::TOO_MANY_REQUESTS.into());
@@ -468,7 +477,7 @@ async fn auth_login(
     headers: HeaderMap,
     Json(payload): Json<AuthPasswordPayload>,
 ) -> Result<Response, AppError> {
-    let throttle_key = extract_client_ip(&headers, peer);
+    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
     let now = std::time::Instant::now();
     if !state.login_throttle.is_allowed(&throttle_key, now) {
         return Err(StatusCode::TOO_MANY_REQUESTS.into());
@@ -522,7 +531,7 @@ async fn admin_change_password(
 ) -> Result<Response, AppError> {
     ensure_admin(&state, &headers).await?;
 
-    let throttle_key = extract_client_ip(&headers, peer);
+    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
     let now = std::time::Instant::now();
     if !state.login_throttle.is_allowed(&throttle_key, now) {
         return Err(StatusCode::TOO_MANY_REQUESTS.into());
@@ -588,7 +597,7 @@ async fn public_me(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<PublicMeResponse>, AppError> {
-    let client_ip = extract_client_ip(&headers, peer);
+    let client_ip = extract_client_ip(&headers, peer, state.trust_proxy_headers);
     let client_mac = lookup_mac_with_fallback(&state.arp, &client_ip).await;
     let active_bypass = state
         .bypass
@@ -619,7 +628,7 @@ async fn create_bypass_request(
         return Err(StatusCode::BAD_REQUEST.into());
     }
 
-    let client_ip = extract_client_ip(&headers, peer);
+    let client_ip = extract_client_ip(&headers, peer, state.trust_proxy_headers);
     if !state
         .bypass_request_limiter
         .try_acquire(&client_ip, std::time::Instant::now())
@@ -1381,6 +1390,7 @@ mod tests {
             local_dns,
             login_throttle: Arc::new(LoginThrottle::new()),
             bypass_request_limiter: Arc::new(RateLimiter::for_bypass_requests()),
+            trust_proxy_headers: false,
             setup_token: Arc::new(SetupToken::new(Some(TEST_SETUP_TOKEN.to_string()))),
         };
         (state, token)
@@ -1958,6 +1968,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn test_extract_client_ip_proxy_trust_modes() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.7, 10.0.0.1".parse().unwrap());
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let lan = SocketAddr::from(([192, 168, 1, 9], 1234));
+
+        // Default: headers ignored, even from loopback
+        assert_eq!(extract_client_ip(&headers, loopback, false), "127.0.0.1");
+        // Enabled: honoured from loopback only
+        assert_eq!(extract_client_ip(&headers, loopback, true), "203.0.113.7");
+        assert_eq!(extract_client_ip(&headers, lan, true), "192.168.1.9");
+
+        let mut real_ip = HeaderMap::new();
+        real_ip.insert("x-real-ip", "203.0.113.8".parse().unwrap());
+        assert_eq!(extract_client_ip(&real_ip, loopback, false), "127.0.0.1");
+        assert_eq!(extract_client_ip(&real_ip, loopback, true), "203.0.113.8");
+
+        // Garbage header falls back to the peer
+        let mut bad = HeaderMap::new();
+        bad.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
+        assert_eq!(extract_client_ip(&bad, loopback, true), "127.0.0.1");
+    }
+
+    async fn public_me_ip(state: AppState) -> serde_json::Value {
+        let req = Request::builder()
+            .uri("/api/public/me")
+            .header("x-forwarded-for", "203.0.113.50")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+            .body(Body::empty())
+            .unwrap();
+        let resp = build_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        json_body(resp).await["client_ip"].clone()
+    }
+
+    #[tokio::test]
+    async fn test_proxy_headers_respect_app_state_flag() {
+        let (state, _token) = test_app_state();
+        assert_eq!(public_me_ip(state.clone()).await, "127.0.0.1");
+        let trusted = AppState {
+            trust_proxy_headers: true,
+            ..state
+        };
+        assert_eq!(public_me_ip(trusted).await, "203.0.113.50");
     }
 
     fn ws_request(uri: &str, cookie: Option<&str>) -> Request<Body> {

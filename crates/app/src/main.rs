@@ -60,6 +60,12 @@ struct Args {
     #[arg(long, default_value_t = false, env = "DNS_RESET_ADMIN_PASSWORD")]
     reset_admin_password: bool,
 
+    /// Trust X-Forwarded-For / X-Real-IP from a loopback peer. Enable only
+    /// when the web UI sits behind a local reverse proxy; otherwise any local
+    /// process could spoof its client IP.
+    #[arg(long, default_value_t = false, env = "DNS_TRUST_PROXY_HEADERS")]
+    trust_proxy_headers: bool,
+
     /// Skip downloading remote blocklists on startup (useful for offline tests)
     #[arg(long, default_value_t = false, env = "DNS_SKIP_INITIAL_SYNC")]
     skip_initial_sync: bool,
@@ -83,6 +89,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let db = Database::open(&args.db_path)?;
+
+    if args.trust_proxy_headers {
+        info!("Trusting X-Forwarded-For / X-Real-IP from loopback peers (reverse proxy mode)");
+    }
 
     match apply_admin_password(
         &db,
@@ -179,6 +189,7 @@ async fn main() -> anyhow::Result<()> {
         arp,
         local_dns,
         login_throttle: Arc::new(dns_blocker_api::auth::LoginThrottle::new()),
+        trust_proxy_headers: args.trust_proxy_headers,
         bypass_request_limiter: Arc::new(dns_blocker_api::auth::RateLimiter::for_bypass_requests()),
         setup_token: Arc::new(SetupToken::new(setup_token)),
     };
@@ -313,6 +324,14 @@ fn apply_admin_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trust_proxy_headers_defaults_off_and_parses_flag() {
+        let args = Args::try_parse_from(["dns-blocker"]).unwrap();
+        assert!(!args.trust_proxy_headers);
+        let args = Args::try_parse_from(["dns-blocker", "--trust-proxy-headers"]).unwrap();
+        assert!(args.trust_proxy_headers);
+    }
 
     #[test]
     fn test_resolve_initial_upstreams_preserves_saved_setting() {
