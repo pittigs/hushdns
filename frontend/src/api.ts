@@ -102,6 +102,11 @@ export interface BypassRequest {
   id: number;
   client_ip: string;
   client_mac: string | null;
+  /**
+   * true = MAC was resolved from the server's ARP table, false = typed in by the client.
+   * Missing on older servers: treat as unknown.
+   */
+  mac_verified?: boolean;
   device_name: string | null;
   reason: string | null;
   duration_minutes: number;

@@ -66,7 +66,7 @@ export const lists: BlocklistRecord[] = [
   },
 ];
 
-export const bypassRequests: (BypassRequest & { mac_verified?: boolean })[] = [
+export const bypassRequests: BypassRequest[] = [
   {
     id: 7,
     client_ip: '192.168.1.50',

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import AdminPanel from './AdminPanel';
-import { FakeWebSocket, installAdminMocks } from '../test/fixtures';
+import { bypassRequests, FakeWebSocket, installAdminMocks } from '../test/fixtures';
 
 function renderPanel() {
   const onUnauthorized = vi.fn();
@@ -92,5 +92,33 @@ describe('AdminPanel smoke tests', () => {
     installAdminMocks({ '/api/stats': { status: 401 } });
     const { onUnauthorized } = renderPanel();
     await vi.waitFor(() => expect(onUnauthorized).toHaveBeenCalled());
+  });
+});
+
+describe('Bypass requests – MAC verification badge', () => {
+  async function openBypasses(macVerified: boolean | undefined) {
+    const req = { ...bypassRequests[0], mac_verified: macVerified };
+    if (macVerified === undefined) delete req.mac_verified;
+    installAdminMocks({ '/api/admin/bypass-requests': { body: [req] } });
+    const { user } = renderPanel();
+    await screen.findByText('DNS-Anfragen gesamt');
+    await openTab(user, /Freigaben/);
+    await screen.findByText('192.168.1.50');
+  }
+
+  it('shows "MAC unverifiziert" with an explanation when mac_verified is false', async () => {
+    await openBypasses(false);
+    const badge = screen.getByText('MAC unverifiziert');
+    expect(badge).toHaveAttribute('title', expect.stringContaining('vor dem Genehmigen prüfen'));
+  });
+
+  it('shows no badge for verified MACs', async () => {
+    await openBypasses(true);
+    expect(screen.queryByText('MAC unverifiziert')).not.toBeInTheDocument();
+  });
+
+  it('shows no badge when the server does not report mac_verified', async () => {
+    await openBypasses(undefined);
+    expect(screen.queryByText('MAC unverifiziert')).not.toBeInTheDocument();
   });
 });

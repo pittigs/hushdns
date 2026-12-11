@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Clock, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Check, Clock, Trash2, X } from 'lucide-react';
 import { api, BypassRequest, ClientBypass, KnownClient } from '../../api';
 import { formatRemaining } from '../UserPortal';
 import DirectBypassForm from './DirectBypassForm';
@@ -104,6 +104,7 @@ export default function BypassesTab({
                           {req.client_mac}
                         </span>
                       )}
+                      {req.client_mac && req.mac_verified === false && <UnverifiedMacBadge />}
                       {req.device_name && (
                         <span className="rounded bg-sky-500/15 px-2 py-0.5 text-xs text-sky-300">
                           {req.device_name}
@@ -256,5 +257,18 @@ export default function BypassesTab({
         </section>
       )}
     </div>
+  );
+}
+
+/** Shown when the request's MAC was entered by the client instead of read from the ARP table. */
+export function UnverifiedMacBadge() {
+  return (
+    <span
+      title="Diese MAC-Adresse wurde vom Gerät selbst angegeben und nicht in der ARP-Tabelle des Servers gefunden. Bitte vor dem Genehmigen prüfen."
+      className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-300 ring-1 ring-amber-500/30"
+    >
+      <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+      MAC unverifiziert
+    </span>
   );
 }
