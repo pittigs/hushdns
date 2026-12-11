@@ -1280,30 +1280,50 @@ async fn admin_test_upstream(
 ) -> Result<Json<TestUpstreamResponse>, AppError> {
     ensure_admin(&state, &headers).await?;
 
+    // Only strings that are valid upstream specs (https:// DoH, quic:// DoQ,
+    // udp:// or bare IP[:port]) may be probed. Loopback/LAN targets stay
+    // allowed: local resolvers are legitimate upstreams.
     let trimmed = payload.upstream.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > MAX_UPSTREAM_LEN {
         return Err(StatusCode::BAD_REQUEST.into());
     }
-
     let canonical_name = UpstreamProtocol::parse(trimmed)
-        .map(|p| p.display_name())
-        .unwrap_or_else(|_| trimmed.to_string());
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .display_name();
 
-    match test_upstream(trimmed).await {
-        Ok((latency_ms, answers)) => Ok(Json(TestUpstreamResponse {
+    Ok(Json(
+        run_upstream_test(canonical_name, UPSTREAM_TEST_TIMEOUT).await,
+    ))
+}
+
+const MAX_UPSTREAM_LEN: usize = 512;
+/// Upper bound for one upstream test, so a slow or blackholed target can't
+/// hold the request open for the sum of the per-protocol timeouts.
+const UPSTREAM_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+async fn run_upstream_test(upstream: String, limit: std::time::Duration) -> TestUpstreamResponse {
+    let result = match tokio::time::timeout(limit, test_upstream(&upstream)).await {
+        Ok(res) => res,
+        Err(_) => Err(anyhow::anyhow!(
+            "Upstream test timed out after {} ms",
+            limit.as_millis()
+        )),
+    };
+    match result {
+        Ok((latency_ms, answers)) => TestUpstreamResponse {
             ok: true,
-            upstream: canonical_name,
+            upstream,
             latency_ms,
             answers,
             error: None,
-        })),
-        Err(err) => Ok(Json(TestUpstreamResponse {
+        },
+        Err(err) => TestUpstreamResponse {
             ok: false,
-            upstream: canonical_name,
+            upstream,
             latency_ms: 0.0,
             answers: Vec::new(),
             error: Some(err.to_string()),
-        })),
+        },
     }
 }
 
@@ -1666,22 +1686,44 @@ mod tests {
             serde_json::json!(["https://doh.dns.sb/dns-query", "udp://1.1.1.1:53"])
         );
 
-        // POST /api/admin/upstreams/test with invalid upstream returns ok=false, error!=null
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/api/admin/upstreams/test")
-            .header(
-                header::COOKIE,
-                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
-            )
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"upstream":"http://invalid.example"}"#))
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let test_err = json_body(resp).await;
-        assert_eq!(test_err["ok"], false);
-        assert!(test_err["error"].as_str().is_some());
+        // POST /api/admin/upstreams/test only accepts valid upstream specs
+        for bad in [
+            "http://invalid.example",
+            "",
+            "ftp://10.0.0.1",
+            "not an upstream",
+            "file:///etc/passwd",
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/upstreams/test")
+                .header(
+                    header::COOKIE,
+                    format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "upstream": bad }).to_string(),
+                ))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "upstream {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_upstream_test_is_time_limited() {
+        // TEST-NET-1 never answers; the core UDP timeout is 3 s, ours fires first
+        let started = std::time::Instant::now();
+        let resp = run_upstream_test(
+            "udp://192.0.2.1:53".to_string(),
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!resp.ok);
+        assert_eq!(resp.upstream, "udp://192.0.2.1:53");
+        assert!(resp.error.unwrap().contains("timed out"));
     }
 
     #[tokio::test]
