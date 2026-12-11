@@ -42,7 +42,9 @@ describe('AdminAuthView – first run setup', () => {
     const fetchMock = installFetchRoutes({});
     renderView(false);
     await fillSetup('tok', 'secret1', 'secret2');
-    expect(await screen.findByText('Die beiden Passwörter stimmen nicht überein.')).toBeInTheDocument();
+    expect(
+      await screen.findByText('Die beiden Passwörter stimmen nicht überein.')
+    ).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -59,7 +61,9 @@ describe('AdminAuthView – first run setup', () => {
   });
 
   it('sends the trimmed token and calls onAuthenticated on success', async () => {
-    const fetchMock = installFetchRoutes({ 'POST /api/auth/setup': { body: { ok: true, message: 'ok' } } });
+    const fetchMock = installFetchRoutes({
+      'POST /api/auth/setup': { body: { ok: true, message: 'ok' } },
+    });
     const { onAuthenticated } = renderView(false);
     await fillSetup('  my-token  ');
     expect(onAuthenticated).toHaveBeenCalled();

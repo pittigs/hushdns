@@ -45,7 +45,7 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
         onUnauthorized();
       }
     },
-    [onUnauthorized],
+    [onUnauthorized]
   );
 
   const loadStats = useCallback(async () => {
@@ -117,7 +117,7 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
       setQueries((prev) => [ev, ...prev].slice(0, 200));
       loadStats();
     },
-    [loadStats],
+    [loadStats]
   );
   const wsConnected = useLiveQueries(handleLiveQuery);
 
@@ -140,11 +140,11 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
 
   const reloadRulesAndStats = useCallback(
     () => Promise.all([loadRules(), loadStats()]),
-    [loadRules, loadStats],
+    [loadRules, loadStats]
   );
   const reloadBypassesAndStats = useCallback(
     () => Promise.all([loadBypassData(), loadStats()]),
-    [loadBypassData, loadStats],
+    [loadBypassData, loadStats]
   );
 
   const pendingCount =

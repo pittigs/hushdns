@@ -30,7 +30,7 @@ export default function QueryLogTab({
       showToast(
         ruleType === 'block'
           ? `${domain} zur Blacklist hinzugefügt`
-          : `${domain} zur Whitelist hinzugefügt`,
+          : `${domain} zur Whitelist hinzugefügt`
       );
     } catch (e) {
       handleApiError(e);

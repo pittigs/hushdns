@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { api, LocalDnsRecord, UnauthorizedError } from '../api';
 import type { ShowToast } from './admin/useToast';
 import LocalDnsSection from './settings/LocalDnsSection';
+import PasswordSection from './settings/PasswordSection';
 import { extractErrorMessage } from './settings/settingsUtils';
 import UpstreamSection from './settings/UpstreamSection';
 
@@ -64,6 +65,9 @@ export default function SettingsTab({ onSaved, onUnauthorized, showToast }: Sett
         onUnauthorized={onUnauthorized}
         showToast={showToast}
       />
+
+      {/* Section 3: Admin-Passwort */}
+      <PasswordSection onUnauthorized={onUnauthorized} />
     </div>
   );
 }

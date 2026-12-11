@@ -107,7 +107,12 @@ export const activeBypasses: ClientBypass[] = [
 ];
 
 export const knownClients: KnownClient[] = [
-  { client_ip: '192.168.1.20', client_mac: 'aa:bb:cc:dd:ee:ff', query_count: 90, active_bypass: null },
+  {
+    client_ip: '192.168.1.20',
+    client_mac: 'aa:bb:cc:dd:ee:ff',
+    query_count: 90,
+    active_bypass: null,
+  },
 ];
 
 export const localDns: LocalDnsRecord[] = [

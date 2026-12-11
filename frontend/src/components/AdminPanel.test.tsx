@@ -22,7 +22,9 @@ describe('AdminPanel smoke tests', () => {
     expect(screen.getByText('1.234')).toBeInTheDocument();
     expect(screen.getByText('ads.example.com')).toBeInTheDocument();
     expect(screen.getByText('Top Clients')).toBeInTheDocument();
-    expect(screen.getByText('Aktive Upstream-DNS-Server (Prioritätsreihenfolge)')).toBeInTheDocument();
+    expect(
+      screen.getByText('Aktive Upstream-DNS-Server (Prioritätsreihenfolge)')
+    ).toBeInTheDocument();
   });
 
   it('opens the live WebSocket without a token in the URL', async () => {

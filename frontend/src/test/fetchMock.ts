@@ -21,7 +21,9 @@ export function mockResponse({ status = 200, body = {} }: MockResponseInit = {})
  * Keys are matched as `"METHOD /path"` first, then `"/path"` (query string stripped).
  * Unmatched requests resolve to an empty JSON object.
  */
-export function installFetchRoutes(routes: Record<string, MockResponseInit | (() => MockResponseInit)>) {
+export function installFetchRoutes(
+  routes: Record<string, MockResponseInit | (() => MockResponseInit)>
+) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();
     const path = url.split('?')[0];
