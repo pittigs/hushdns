@@ -1,11 +1,11 @@
 ---
-name: dns-blocker-teams
+name: hushdns-teams
 description: Expert teams and architectural blueprints for developing, packaging, and operating a high-performance Rust-based DNS blocker (Pi-hole alternative) with embedded UI, SQLite WAL, DoH/DoQ, IP+MAC bypasses, Local DNS, and multi-arch builds.
 ---
 
-# DNS Blocker Project: Team Roles & Architecture Skill
+# hushdns Project: Team Roles & Architecture Skill
 
-This skill defines the 4 specialized development teams, responsibilities, architectural conventions, and workflows for building, shipping, and operating our high-performance Rust DNS Blocker (Pi-hole / AdGuard Home alternative).
+This skill defines the 4 specialized development teams, responsibilities, architectural conventions, and workflows for building, shipping, and operating our high-performance Rust hushdns (Pi-hole / AdGuard Home alternative).
 
 ---
 
@@ -18,7 +18,7 @@ The architecture diagram, request pipeline and workspace layout live in **one pl
 ## 👥 The 4 Specialized Teams
 
 ### 1. ⚙️ Team Backend (Core DNS & Filter Engine)
-* **Crate:** `crates/core` (`dns-blocker-core`) + `crates/app` (`dns-blocker-app` / binary `dns-blocker`)
+* **Crate:** `crates/core` (`hushdns-core`) + `crates/app` (`hushdns-app` / binary `hushdns`)
 * **Focus:** Extreme low-latency packet processing, async concurrency, zero blocking on the DNS hot path, and encrypted upstream forwarding.
 * **Tech Stack:**
   - `tokio` (Async runtime)
@@ -36,12 +36,12 @@ The architecture diagram, request pipeline and workspace layout live in **one pl
 ---
 
 ### 2. 🗄️ Team Storage & API (Services, Metrics, Auth & Control Plane)
-* **Crate:** `crates/api` (`dns-blocker-api`)
+* **Crate:** `crates/api` (`hushdns-api`)
 * **Focus:** High-throughput SQLite WAL persistence, PBKDF2 admin authentication, client bypass workflow, and real-time REST/WebSocket control plane.
 * **Tech Stack:**
   - `axum` (REST & WebSocket server)
   - `rusqlite` (`bundled` SQLite in WAL mode, async batch logger via `spawn_logger`)
-  - `ring` + `base64` (PBKDF2-HMAC-SHA256 password hashing with 100,000 iterations, `HttpOnly` session cookies `dns_blocker_session` + Bearer token support)
+  - `ring` + `base64` (PBKDF2-HMAC-SHA256 password hashing with 100,000 iterations, `HttpOnly` session cookies `hushdns_session` + Bearer token support)
   - `rust-embed` (`#[folder = "../../frontend/dist"]`) + `mime_guess`
 * **Key Deliverables:**
   - **Default Blocklist Seed:** Seeds `HaGeZi Multi PRO++ (Standard)` (`https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.plus.txt`) enabled by default while migrating away legacy seed lists.
@@ -75,14 +75,14 @@ The architecture diagram, request pipeline and workspace layout live in **one pl
 ---
 
 ### 4. 🚀 Team DevOps & Cross-Platform (Multi-Arch Docker, CI/CD, Systemd & Docs)
-* **Owned Files:** `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.github/` (`workflows/ci.yml`, `workflows/release.yml`, `dependabot.yml`), `deploy/dns-blocker.service`, `README.md`, `CROSS_PLATFORM.md`
+* **Owned Files:** `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.github/` (`workflows/ci.yml`, `workflows/release.yml`, `dependabot.yml`), `deploy/hushdns.service`, `README.md`, `CROSS_PLATFORM.md`
 * **Focus:** Reproducible multi-architecture builds, minimal non-root container images, automated release pipelines, dependency auditing, hardened Linux service deployment, and accurate operational documentation.
 * **Key Deliverables** (details are documented in the files themselves; keep this list short):
   - **Multi-stage, multi-arch `Dockerfile`:** frontend build on `$BUILDPLATFORM`, Rust build and runtime on the **same pinned Alpine release** (tag + digest), runtime as unprivileged UID/GID `10053` with `cap_net_bind_service` file capability for port 53, `HEALTHCHECK` on `GET /api/health`.
   - **`docker-compose.yml`:** `cap_drop: ALL` + `NET_BIND_SERVICE`, `network_mode: host` (Linux/Pi, real client IP + MAC) vs. `ports:` (Docker Desktop).
   - **CI (`ci.yml`):** frontend build + production `npm audit`, Rust fmt/clippy/test, blocking `cargo audit`.
   - **Release (`release.yml`):** 6-target binary matrix with per-archive `.sha256` + `SHA256SUMS.txt`, multi-arch GHCR image, pre-release handling for `v*-rc*` tags.
-  - **Hardened `systemd` unit:** non-root `dnsblocker`, only `CAP_NET_BIND_SERVICE`, `ProtectSystem=strict`, syscall filter; `/proc/net/arp` must stay readable for MAC detection.
+  - **Hardened `systemd` unit:** non-root `hushdns`, only `CAP_NET_BIND_SERVICE`, `ProtectSystem=strict`, syscall filter; `/proc/net/arp` must stay readable for MAC detection.
   - **Documentation (`README.md`, German):** architecture, quickstart, operations (setup token, password reset, reverse proxy, health check), CLI/ENV reference, build matrix.
 
 ---
@@ -90,4 +90,4 @@ The architecture diagram, request pipeline and workspace layout live in **one pl
 ## 🔄 Interaction Guidelines Between Teams
 1. **Core Engine never blocks on Disk/DB/Subprocesses:** All query logging is sent over bounded broadcast channels to the SQLite batch logger; ARP lookups read from an in-memory `ArpTable` refreshed asynchronously every 15 seconds.
 2. **Hot-Reload Everything at Runtime:** Filter rules, HaGeZi/custom blocklists, Local DNS records, IP/MAC bypasses, and upstream resolvers update live in memory without dropping DNS listeners.
-3. **Single-Binary & Multi-Arch Discipline:** Any new frontend asset must compile into `frontend/dist` so `rust-embed` packs it into `dns-blocker`; all new CLI flags/ENV vars in `crates/app/src/main.rs` must stay synchronized with `Dockerfile`, `docker-compose.yml`, `deploy/dns-blocker.service`, and `README.md`.
+3. **Single-Binary & Multi-Arch Discipline:** Any new frontend asset must compile into `frontend/dist` so `rust-embed` packs it into `hushdns`; all new CLI flags/ENV vars in `crates/app/src/main.rs` must stay synchronized with `Dockerfile`, `docker-compose.yml`, `deploy/hushdns.service`, and `README.md`.

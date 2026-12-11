@@ -134,8 +134,8 @@ jobs:
             echo "tag=dev-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build dns-blocker release binary
-        run: cargo build --release --locked --bin dns-blocker --target ${{ matrix.target }}
+      - name: Build hushdns release binary
+        run: cargo build --release --locked --bin hushdns --target ${{ matrix.target }}
 
       - name: Package Unix archive & SHA256 checksum
         if: runner.os != 'Windows'
@@ -143,8 +143,8 @@ jobs:
         run: |
           mkdir -p dist
           BIN_DIR="target/${{ matrix.target }}/release"
-          ARCHIVE="dns-blocker-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
-          tar -czf "dist/${ARCHIVE}" -C "${BIN_DIR}" "dns-blocker"
+          ARCHIVE="hushdns-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C "${BIN_DIR}" "hushdns"
           (
             cd dist
             if command -v sha256sum >/dev/null 2>&1; then
@@ -159,8 +159,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $archive = "dns-blocker-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.zip"
-          $binPath = "target\${{ matrix.target }}\release\dns-blocker${{ matrix.bin_ext }}"
+          $archive = "hushdns-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.zip"
+          $binPath = "target\${{ matrix.target }}\release\hushdns${{ matrix.bin_ext }}"
           Compress-Archive -Path $binPath -DestinationPath "dist\$archive" -Force
           $hash = (Get-FileHash "dist\$archive" -Algorithm SHA256).Hash.ToLower()
           # LF line ending (Set-Content would write CRLF and break

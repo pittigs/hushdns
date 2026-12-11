@@ -6,7 +6,7 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::num::NonZeroU32;
 
-pub const SESSION_COOKIE_NAME: &str = "dns_blocker_session";
+pub const SESSION_COOKIE_NAME: &str = "hushdns_session";
 const PBKDF2_ITERATIONS: u32 = 100_000;
 
 pub fn hash_password(password: &str) -> Result<String> {

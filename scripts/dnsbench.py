@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""DNS answer-latency benchmark for dns-blocker (no dependencies).
+"""DNS answer-latency benchmark for hushdns (no dependencies).
 
-Measures how fast a running dns-blocker answers each kind of query:
+Measures how fast a running hushdns answers each kind of query:
   - blocked   (filter hit)
   - upstream  (first lookup of a domain that is not cached yet)
   - cached    (repeat lookup served from the in-memory cache)
 
 Usage:
   # start a server (release build gives representative numbers)
-  cargo build --release --bin dns-blocker
-  ./target/release/dns-blocker --dns-port 15338 --web-port 18083 \
+  cargo build --release --bin hushdns
+  ./target/release/hushdns --dns-port 15338 --web-port 18083 \
       --db-path /tmp/bench.db --skip-initial-sync
 
   python3 scripts/dnsbench.py                       # 127.0.0.1:15338

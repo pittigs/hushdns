@@ -1,4 +1,4 @@
-# DNS Blocker – Roadmap
+# hushdns – Roadmap
 
 Status: **all phases implemented and all review findings fixed (2026-12-11)**; tagged `v0.1.0` locally (not published). The detailed task tables below are the original plan; this section is the current state.
 
@@ -31,7 +31,7 @@ Status: **all phases implemented and all review findings fixed (2026-12-11)**; t
 
 ## Teams
 
-Team names and boundaries follow `.gemini/skills/dns-blocker-teams/SKILL.md`.
+Team names and boundaries follow `.gemini/skills/hushdns-teams/SKILL.md`.
 
 | Team | Owns | Crates / paths |
 | :--- | :--- | :--- |
@@ -145,7 +145,7 @@ Status of work completed so far:
 | 5b | Confirm CI is green on GitHub | First real run of `ci.yml` |
 | 5c | Dry-run the release workflow with a pre-release tag (`v0.1.0-rc1`) | Check all six binaries and checksums |
 | 5d | Verify the multi-arch Docker image (`linux/amd64`, `arm64`, `arm/v7`) | Buildx and QEMU locally or in CI |
-| 5e | Test the systemd unit on a real Linux host or Raspberry Pi | `deploy/dns-blocker.service` |
+| 5e | Test the systemd unit on a real Linux host or Raspberry Pi | `deploy/hushdns.service` |
 | 5f | Tag `v0.1.0`, publish the release | |
 | 5g | Trim the duplicated architecture text in `.gemini/skills/…/SKILL.md` (it repeats at lines 12 and 122) or generate it from the code | Prevents drift |
 

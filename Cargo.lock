@@ -452,63 +452,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dns-blocker-api"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "chrono",
- "dns-blocker-core",
- "mime_guess",
- "ring",
- "rusqlite",
- "rust-embed",
- "serde",
- "serde_json",
- "tokio",
- "tower 0.4.13",
- "tower-http 0.5.2",
- "tracing",
-]
-
-[[package]]
-name = "dns-blocker-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "dns-blocker-api",
- "dns-blocker-core",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "dns-blocker-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "chrono",
- "hickory-proto",
- "moka",
- "parking_lot",
- "quinn",
- "regex",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "url",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -784,6 +727,63 @@ name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
+
+[[package]]
+name = "hushdns-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "hushdns-core",
+ "mime_guess",
+ "ring",
+ "rusqlite",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower 0.4.13",
+ "tower-http 0.5.2",
+ "tracing",
+]
+
+[[package]]
+name = "hushdns-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hushdns-api",
+ "hushdns-core",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "hushdns-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "chrono",
+ "hickory-proto",
+ "moka",
+ "parking_lot",
+ "quinn",
+ "regex",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "url",
+ "webpki-roots 0.26.11",
+]
 
 [[package]]
 name = "hybrid-array"

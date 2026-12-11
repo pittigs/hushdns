@@ -73,7 +73,7 @@ export default function AdminHeader({
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-lg font-semibold tracking-tight">DNS Blocker</h1>
+              <h1 className="text-lg font-semibold tracking-tight">hushdns</h1>
               <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/30">
                 Admin-Panel
               </span>

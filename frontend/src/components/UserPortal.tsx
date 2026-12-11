@@ -120,7 +120,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="text-lg font-semibold tracking-tight">DNS Blocker</h1>
+                <h1 className="text-lg font-semibold tracking-tight">hushdns</h1>
                 <span className="rounded-full bg-slate-800 px-2 py-0.5 text-xs font-medium text-slate-300">
                   Nutzer-Portal
                 </span>

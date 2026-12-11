@@ -1,11 +1,11 @@
 [package]
-name = "dns-blocker-api"
+name = "hushdns-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-dns-blocker-core = { path = "../core" }
+hushdns-core = { path = "../core" }
 tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true

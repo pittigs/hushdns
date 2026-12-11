@@ -1,11 +1,11 @@
 services:
-  dns-blocker:
+  hushdns:
     build: .
-    container_name: dns-blocker
+    container_name: hushdns
     restart: unless-stopped
     # --------------------------------------------------------------------------
     # Nicht-Root-Betrieb (seit Roadmap 3i):
-    # Der Prozess läuft im Image als Benutzer `dnsblocker` (UID/GID 10053).
+    # Der Prozess läuft im Image als Benutzer `hushdns` (UID/GID 10053).
     # Port 53 funktioniert trotzdem:
     #  - Bridge-Netz (`ports:`): Docker erlaubt im Container-Netz-Namespace
     #    ohnehin das Binden von Ports < 1024 (ip_unprivileged_port_start=0).
@@ -24,7 +24,7 @@ services:
     #   selbst ab; dort ist meist nichts zu tun.)
     # (bei einem benannten Volume z. B.:
     #    docker run --rm -v <volume>:/data alpine chown -R 10053:10053 /data)
-    # Sonst bricht der Start mit "permission denied" auf dns_blocker.db ab.
+    # Sonst bricht der Start mit "permission denied" auf hushdns.db ab.
     # --------------------------------------------------------------------------
     cap_drop:
       - ALL
@@ -38,7 +38,7 @@ services:
     environment:
       - DNS_PORT=53
       - WEB_PORT=8080
-      - DNS_DB_PATH=/data/dns_blocker.db
+      - DNS_DB_PATH=/data/hushdns.db
       - DNS_UPSTREAMS=https://doh.dns.sb/dns-query,udp://185.222.222.222:53
       # Optional: Setzt oder überschreibt beim Start das Admin-Passwort
       # - DNS_ADMIN_PASSWORD=sicheres-passwort
@@ -46,7 +46,7 @@ services:
     # Netzwerk-Modus:
     #
     # 1. Linux / Raspberry Pi (PRODUKTIV EMPFOHLEN):
-    #    Verwende `network_mode: host`, damit dns-blocker echte LAN-Client-IPs
+    #    Verwende `network_mode: host`, damit hushdns echte LAN-Client-IPs
     #    und MAC-Adressen über `/proc/net/arp` für IP+MAC-Ausnahmen erkennt.
     #    Wichtig: Entferne oder kommentiere in diesem Fall den Abschnitt `ports:`
     #    aus (Docker Compose erlaubt nicht beide Optionen gleichzeitig) und

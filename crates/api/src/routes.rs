@@ -12,12 +12,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
-use dns_blocker_core::arp::{normalize_mac, ArpTable};
-use dns_blocker_core::bypass::{BypassManager, ClientBypass};
-use dns_blocker_core::filter::FilterEngine;
-use dns_blocker_core::local_dns::{LocalDnsRecord, LocalDnsStore};
-use dns_blocker_core::server::DnsServer;
-use dns_blocker_core::upstream::{test_upstream, UpstreamProtocol, UpstreamResolver};
+use hushdns_core::arp::{normalize_mac, ArpTable};
+use hushdns_core::bypass::{BypassManager, ClientBypass};
+use hushdns_core::filter::FilterEngine;
+use hushdns_core::local_dns::{LocalDnsRecord, LocalDnsStore};
+use hushdns_core::server::DnsServer;
+use hushdns_core::upstream::{test_upstream, UpstreamProtocol, UpstreamResolver};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -785,7 +785,7 @@ async fn create_bypass_request(
 async fn admin_metrics(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<dns_blocker_core::metrics::DnsMetrics>, AppError> {
+) -> Result<Json<hushdns_core::metrics::DnsMetrics>, AppError> {
     ensure_admin(&state, &headers).await?;
     Ok(Json(state.dns_server.metrics()))
 }
@@ -1499,7 +1499,7 @@ enum StreamEnd {
 /// the broadcast buffer skips the missed events instead of disconnecting.
 async fn stream_query_events<S, V, Fut>(
     sink: &mut S,
-    mut rx: tokio::sync::broadcast::Receiver<dns_blocker_core::server::QueryEvent>,
+    mut rx: tokio::sync::broadcast::Receiver<hushdns_core::server::QueryEvent>,
     recheck_every: std::time::Duration,
     mut session_valid: V,
 ) -> StreamEnd
@@ -1607,7 +1607,7 @@ mod tests {
     use super::*;
     use axum::body::{to_bytes, Body};
     use axum::http::{Method, Request};
-    use dns_blocker_core::server::{QueryEvent, QueryStatus};
+    use hushdns_core::server::{QueryEvent, QueryStatus};
     use tower::ServiceExt;
 
     const TEST_SETUP_TOKEN: &str = "test-setup-token";
@@ -1754,7 +1754,7 @@ mod tests {
         // In-memory store must be synced immediately
         assert!(state
             .local_dns
-            .lookup("nas.local", dns_blocker_core::local_dns::RecordType::A)
+            .lookup("nas.local", hushdns_core::local_dns::RecordType::A)
             .is_some());
 
         // List records
@@ -1788,7 +1788,7 @@ mod tests {
         assert_eq!(del_body["ok"], true);
         assert!(state
             .local_dns
-            .lookup("nas.local", dns_blocker_core::local_dns::RecordType::A)
+            .lookup("nas.local", hushdns_core::local_dns::RecordType::A)
             .is_none());
     }
 

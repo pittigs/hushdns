@@ -1,5 +1,5 @@
 [package]
-name = "dns-blocker-core"
+name = "hushdns-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,16 +1,16 @@
 [package]
-name = "dns-blocker-app"
+name = "hushdns-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "dns-blocker"
+name = "hushdns"
 path = "src/main.rs"
 
 [dependencies]
-dns-blocker-core = { path = "../core" }
-dns-blocker-api = { path = "../api" }
+hushdns-core = { path = "../core" }
+hushdns-api = { path = "../api" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

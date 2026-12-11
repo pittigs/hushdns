@@ -1,8 +1,8 @@
-# DNS Blocker
+# hushdns
 
 Ein extrem schneller, ressourcensparender **Rust-basierter DNS-Blocker** (Alternative zu Pi-hole / AdGuard Home) mit eingebetteter React-Weboberfläche, SQLite-WAL-Persistenz, **DNS-over-HTTPS (DoH)**, **DNS-over-QUIC (DoQ)**, lokalen DNS-Einträgen und **IP+MAC-basierten Client-Ausnahmen**.
 
-Die gesamte Anwendung (DNS-Engine, REST/WebSocket-API und Frontend-SPA via `rust-embed`) wird in ein einziges statisches Binary (`dns-blocker`) kompiliert.
+Die gesamte Anwendung (DNS-Engine, REST/WebSocket-API und Frontend-SPA via `rust-embed`) wird in ein einziges statisches Binary (`hushdns`) kompiliert.
 
 ---
 
@@ -26,7 +26,7 @@ Die gesamte Anwendung (DNS-Engine, REST/WebSocket-API und Frontend-SPA via `rust
 flowchart TD
     Client["LAN-Clients (PC, Smartphone, IoT)"] -->|DNS UDP/TCP :53 / :5335| CoreDNS["DnsServer (crates/core)"]
 
-    subgraph Rust Single Binary (dns-blocker)
+    subgraph Rust Single Binary (hushdns)
         CoreDNS -->|0. Lokal-DNS A/AAAA| LocalDNS["LocalDnsStore (In-Memory)"]
         CoreDNS -->|1. IP + MAC Lookup| ARP["ArpTable (15s Background-Refresh)"]
         CoreDNS -->|2. Ausnahme prüfen| Bypass["BypassManager (IP/MAC)"]
@@ -54,9 +54,9 @@ flowchart TD
 
 ### Workspace-Struktur
 
-- `crates/core` (`dns-blocker-core`): UDP/TCP DNS-Server (`hickory-proto`), `FilterEngine` (Adblock `||domain^`, Hosts-Format und Plain-Domain-Listen mit Subdomain-Matching), `LocalDnsStore` (`A`/`AAAA`), `DnsCache` (`moka`), `UpstreamResolver` (`https://` DoH, `quic://`/`doq://` DoQ via `quinn`, `udp://`), `ArpTable` (`/proc/net/arp` unter Linux, `arp -an` unter macOS, `arp -a` unter Windows) und `BypassManager`.
-- `crates/api` (`dns-blocker-api`): `axum`-Webserver, SQLite (`rusqlite` `bundled`) im WAL-Modus, PBKDF2-HMAC-SHA256-Passwort-Hashing (`ring`, 100.000 Iterationen) mit `HttpOnly`-Session-Cookies (`dns_blocker_session`) & Bearer-Support, WebSocket-Stream (`/api/ws`) sowie `rust-embed` für `frontend/dist`.
-- `crates/app` (`dns-blocker-app` -> Binary `dns-blocker`): CLI/ENV-Konfiguration via `clap`, Start-Initialisierung und automatischer Background-Task (alle 12 Stunden Blocklisten-Sync, alle 24 Stunden Bereinigung von Query-Logs > 30 Tage und abgelaufener Sessions).
+- `crates/core` (`hushdns-core`): UDP/TCP DNS-Server (`hickory-proto`), `FilterEngine` (Adblock `||domain^`, Hosts-Format und Plain-Domain-Listen mit Subdomain-Matching), `LocalDnsStore` (`A`/`AAAA`), `DnsCache` (`moka`), `UpstreamResolver` (`https://` DoH, `quic://`/`doq://` DoQ via `quinn`, `udp://`), `ArpTable` (`/proc/net/arp` unter Linux, `arp -an` unter macOS, `arp -a` unter Windows) und `BypassManager`.
+- `crates/api` (`hushdns-api`): `axum`-Webserver, SQLite (`rusqlite` `bundled`) im WAL-Modus, PBKDF2-HMAC-SHA256-Passwort-Hashing (`ring`, 100.000 Iterationen) mit `HttpOnly`-Session-Cookies (`hushdns_session`) & Bearer-Support, WebSocket-Stream (`/api/ws`) sowie `rust-embed` für `frontend/dist`.
+- `crates/app` (`hushdns-app` -> Binary `hushdns`): CLI/ENV-Konfiguration via `clap`, Start-Initialisierung und automatischer Background-Task (alle 12 Stunden Blocklisten-Sync, alle 24 Stunden Bereinigung von Query-Logs > 30 Tage und abgelaufener Sessions).
 - `frontend`: React 18 + TypeScript + Vite + TailwindCSS + Lucide Icons.
 
 ---
@@ -64,7 +64,7 @@ flowchart TD
 ## Features
 
 - **HaGeZi Multi PRO++ als Standard-Blockliste:** Beim ersten Start wird automatisch `HaGeZi Multi PRO++ (Standard)` (`https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.plus.txt`) in SQLite eingerichtet und aktiviert. Weitere Listen lassen sich im Admin-Panel unter **Blocklisten** hinzufügen, aktivieren/deaktivieren oder manuell aktualisieren (zusätzlich läuft alle 12 Stunden ein automatischer Refresh).
-- **DNS.SB DoH + DoQ Upstream-Resolver & Live-Tester:** Vorkonfiguriert mit `https://doh.dns.sb/dns-query` (DNS-over-HTTPS mit Bootstrap-IPs `185.222.222.222` / `45.11.45.11`, damit DoH auch dann funktioniert, wenn `dns-blocker` selbst der primäre System-Resolver ist) und `udp://185.222.222.222:53` als Fallback. Unterstützt außerdem **DNS-over-QUIC** (`quic://...` / `doq://...`, RFC 9250). Im Tab **Einstellungen** lassen sich Upstreams per Prioritätsliste bearbeiten, persistent in SQLite speichern und per **Live-Tester** (`POST /api/admin/upstreams/test`) inklusive Latenzmessung direkt testen.
+- **DNS.SB DoH + DoQ Upstream-Resolver & Live-Tester:** Vorkonfiguriert mit `https://doh.dns.sb/dns-query` (DNS-over-HTTPS mit Bootstrap-IPs `185.222.222.222` / `45.11.45.11`, damit DoH auch dann funktioniert, wenn `hushdns` selbst der primäre System-Resolver ist) und `udp://185.222.222.222:53` als Fallback. Unterstützt außerdem **DNS-over-QUIC** (`quic://...` / `doq://...`, RFC 9250). Im Tab **Einstellungen** lassen sich Upstreams per Prioritätsliste bearbeiten, persistent in SQLite speichern und per **Live-Tester** (`POST /api/admin/upstreams/test`) inklusive Latenzmessung direkt testen.
 - **Nutzer-Portal (`/`) & geschütztes Admin-Panel (`/admin`):**
   - **`/` (Nutzer-Portal):** Zeigt die eigene Client-IP, erkannte MAC-Adresse, globalen Pause-Status sowie aktive Ausnahmen mit Live-Countdown. Nutzer können eine temporäre Blocklist-Freigabe anfragen (inkl. optionaler manueller MAC-Adresse in gerouteten Netzen).
   - **`/admin` (Admin-Panel):** Geschützt durch Passwort-Setup beim Erststart (abgesichert durch einen einmaligen **Einrichtungs-Token** aus dem Server-Log) oder per `DNS_ADMIN_PASSWORD`. Bietet die Bereiche **Dashboard**, **Freigaben** (Genehmigen/Ablehnen von Nutzer-Anfragen, direkte temporäre/unbefristete IP+MAC-Ausnahmen, Liste bekannter LAN-Clients), **Live Query-Log**, **Regeln**, **Blocklisten** und **Einstellungen**.
@@ -80,19 +80,19 @@ flowchart TD
 
 ### Option A: Fertiges Binary / Source-Build
 
-Lade das passende Archiv aus den [GitHub Releases](../../releases) herunter, prüfe die `.sha256`-Prüfsumme und starte `dns-blocker`:
+Lade das passende Archiv aus den [GitHub Releases](../../releases) herunter, prüfe die `.sha256`-Prüfsumme und starte `hushdns`:
 
 ```bash
-tar -xzf dns-blocker-<version>-<target>.tar.gz
-./dns-blocker --dns-port 5335 --web-port 8080
+tar -xzf hushdns-<version>-<target>.tar.gz
+./hushdns --dns-port 5335 --web-port 8080
 ```
 
 Oder lokal aus dem Quellcode bauen (Voraussetzungen: Node.js 22 LTS & Rust-Toolchain):
 
 ```bash
 cd frontend && npm ci && npm run build && cd ..
-cargo build --release --locked --bin dns-blocker
-./target/release/dns-blocker --dns-port 5335 --web-port 8080
+cargo build --release --locked --bin hushdns
+./target/release/hushdns --dns-port 5335 --web-port 8080
 ```
 
 Danach sind erreichbar:
@@ -101,13 +101,13 @@ Danach sind erreichbar:
 
 - **DNS-Test:** `dig @127.0.0.1 -p 5335 example.com`
 
-> **Erststart:** Solange kein Admin-Passwort existiert, schreibt `dns-blocker` beim Start einen einmaligen **Einrichtungs-Token** ins Log (`journalctl -u dns-blocker`, `docker logs dns-blocker` oder die Konsole). Nur mit diesem Token lässt sich unter `/admin` das erste Passwort festlegen. So kann niemand sonst im LAN das Admin-Konto einer frischen Installation übernehmen. Wer `DNS_ADMIN_PASSWORD` setzt, braucht keinen Token. Details: [Betrieb & Wartung](#betrieb--wartung).
+> **Erststart:** Solange kein Admin-Passwort existiert, schreibt `hushdns` beim Start einen einmaligen **Einrichtungs-Token** ins Log (`journalctl -u hushdns`, `docker logs hushdns` oder die Konsole). Nur mit diesem Token lässt sich unter `/admin` das erste Passwort festlegen. So kann niemand sonst im LAN das Admin-Konto einer frischen Installation übernehmen. Wer `DNS_ADMIN_PASSWORD` setzt, braucht keinen Token. Details: [Betrieb & Wartung](#betrieb--wartung).
 
 ---
 
 ### Option B: Docker & Docker Compose
 
-Der Container läuft **nicht als root**, sondern als Benutzer `dnsblocker` (UID/GID `10053`). Port `53` funktioniert trotzdem (im Bridge-Netz erlaubt Docker niedrige Ports im Container-Namespace, im Host-Netz trägt das Binary die File-Capability `cap_net_bind_service`). Auf Linux-Hosts muss das Datenverzeichnis daher vor dem ersten Start diesem Benutzer gehören:
+Der Container läuft **nicht als root**, sondern als Benutzer `hushdns` (UID/GID `10053`). Port `53` funktioniert trotzdem (im Bridge-Netz erlaubt Docker niedrige Ports im Container-Namespace, im Host-Netz trägt das Binary die File-Capability `cap_net_bind_service`). Auf Linux-Hosts muss das Datenverzeichnis daher vor dem ersten Start diesem Benutzer gehören:
 
 ```bash
 mkdir -p data && sudo chown 10053:10053 data
@@ -123,56 +123,56 @@ Alternativ das veröffentlichte Multi-Arch-Image aus der GitHub Container Regist
 
 ```bash
 docker run -d \
-  --name dns-blocker \
+  --name hushdns \
   --restart unless-stopped \
   --network host \
   --cap-drop ALL --cap-add NET_BIND_SERVICE \
   -v $(pwd)/data:/data \
   -e DNS_UPSTREAMS="https://doh.dns.sb/dns-query,udp://185.222.222.222:53" \
-  ghcr.io/<owner>/dns_blocker:latest
+  ghcr.io/<owner>/hushdns:latest
 ```
 
 > **Wichtig zur Netzwerkkonfiguration (`network_mode: host` vs. `ports:`):**
 > - **Linux / Raspberry Pi (Produktiv empfohlen):** Kommentiere `ports:` in [`docker-compose.yml`](docker-compose.yml) aus und aktiviere `network_mode: host`. Nur im Host-Netzwerk sieht der Container die echten LAN-Client-IPs sowie die MAC-Adressen aus `/proc/net/arp` (nötig für gerätebezogene IP+MAC-Ausnahmen).
-> - **Hinweis für Ubuntu/Debian-Hosts:** Falls Port `53` bereits von `systemd-resolved` belegt ist, deaktiviere den Stub-Listener (`DNSStubListener=no` in `/etc/systemd/resolved.conf`) oder binde `dns-blocker` per `DNS_LISTEN_ADDR` an die spezifische LAN-IP.
+> - **Hinweis für Ubuntu/Debian-Hosts:** Falls Port `53` bereits von `systemd-resolved` belegt ist, deaktiviere den Stub-Listener (`DNSStubListener=no` in `/etc/systemd/resolved.conf`) oder binde `hushdns` per `DNS_LISTEN_ADDR` an die spezifische LAN-IP.
 > - **macOS / Windows Docker Desktop:** Hier ist in [`docker-compose.yml`](docker-compose.yml) standardmäßig das `ports:`-Mapping (`53/udp`, `53/tcp`, `8080/tcp`) aktiv, da Docker Desktop das physische LAN-Interface nicht direkt per Host-Netzwerk durchreicht.
 > - **Capabilities:** `NET_BIND_SERVICE` muss erlaubt bleiben (bei `--cap-drop ALL` per `--cap-add NET_BIND_SERVICE` wieder hinzufügen), sonst startet das Binary nicht. Im Host-Netzwerk **kein** `--security-opt no-new-privileges` setzen: Damit ignoriert der Kernel die File-Capability und Port `53` lässt sich nicht binden.
 
-Das Image enthält einen Docker-`HEALTHCHECK` (`GET /api/health` über BusyBox-`wget`); der Status erscheint in `docker ps` bzw. `docker inspect --format '{{.State.Health.Status}}' dns-blocker`.
+Das Image enthält einen Docker-`HEALTHCHECK` (`GET /api/health` über BusyBox-`wget`); der Status erscheint in `docker ps` bzw. `docker inspect --format '{{.State.Health.Status}}' hushdns`.
 
 ---
 
 ### Option C: Raspberry Pi / Linux mit `systemd`
 
-Die mitgelieferte Unit [`deploy/dns-blocker.service`](deploy/dns-blocker.service) führt `dns-blocker` gehärtet als unprivilegierter Systembenutzer `dnsblocker` aus und nutzt `CAP_NET_BIND_SERVICE`, um Port `53` ohne Root-Rechte zu binden:
+Die mitgelieferte Unit [`deploy/hushdns.service`](deploy/hushdns.service) führt `hushdns` gehärtet als unprivilegierter Systembenutzer `hushdns` aus und nutzt `CAP_NET_BIND_SERVICE`, um Port `53` ohne Root-Rechte zu binden:
 
 ```bash
 # 1. Binary installieren (z. B. aarch64-unknown-linux-musl für Pi 3/4/5 oder armv7 für Pi 2/Zero 2W)
-sudo install -m 0755 dns-blocker /usr/local/bin/dns-blocker
+sudo install -m 0755 hushdns /usr/local/bin/hushdns
 
 # 2. Dedizierten System-User anlegen
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin dnsblocker
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin hushdns
 
 # 3. Optional: Umgebungsvariablen hinterlegen (z. B. initiales Admin-Passwort oder Upstreams)
-sudo tee /etc/default/dns-blocker >/dev/null <<'EOF'
+sudo tee /etc/default/hushdns >/dev/null <<'EOF'
 DNS_UPSTREAMS=https://doh.dns.sb/dns-query,udp://185.222.222.222:53
 # DNS_ADMIN_PASSWORD=dein-passwort
 EOF
-sudo chmod 600 /etc/default/dns-blocker
+sudo chmod 600 /etc/default/hushdns
 
 # 4. systemd-Unit installieren & starten
-sudo cp deploy/dns-blocker.service /etc/systemd/system/dns-blocker.service
+sudo cp deploy/hushdns.service /etc/systemd/system/hushdns.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now dns-blocker
+sudo systemctl enable --now hushdns
 
 # Status & Logs prüfen
-sudo systemctl status dns-blocker
-sudo journalctl -u dns-blocker -f
+sudo systemctl status hushdns
+sudo journalctl -u hushdns -f
 ```
 
-Die Datenbank wird automatisch unter `/var/lib/dns-blocker/dns_blocker.db` abgelegt (`StateDirectory=dns-blocker`).
+Die Datenbank wird automatisch unter `/var/lib/hushdns/hushdns.db` abgelegt (`StateDirectory=hushdns`).
 
-Die Unit ist per Sandboxing gehärtet (u. a. `ProtectSystem=strict`, `NoNewPrivileges`, nur `CAP_NET_BIND_SERVICE`, `SystemCallFilter=@system-service`). `/proc/net/arp` bleibt für die MAC-Erkennung lesbar. Die Härtung lässt sich mit `systemd-analyze security dns-blocker` prüfen.
+Die Unit ist per Sandboxing gehärtet (u. a. `ProtectSystem=strict`, `NoNewPrivileges`, nur `CAP_NET_BIND_SERVICE`, `SystemCallFilter=@system-service`). `/proc/net/arp` bleibt für die MAC-Erkennung lesbar. Die Härtung lässt sich mit `systemd-analyze security hushdns` prüfen.
 
 ---
 
@@ -180,11 +180,11 @@ Die Unit ist per Sandboxing gehärtet (u. a. `ProtectSystem=strict`, `NoNewPrivi
 
 ### Erststart & Einrichtungs-Token
 
-Solange noch kein Admin-Passwort gesetzt ist, schreibt `dns-blocker` bei **jedem** Start einen neuen, einmaligen Einrichtungs-Token ins Log:
+Solange noch kein Admin-Passwort gesetzt ist, schreibt `hushdns` bei **jedem** Start einen neuen, einmaligen Einrichtungs-Token ins Log:
 
 ```bash
-docker logs dns-blocker 2>&1 | grep -A1 "setup token"   # Docker
-sudo journalctl -u dns-blocker | grep -A1 "setup token" # systemd
+docker logs hushdns 2>&1 | grep -A1 "setup token"   # Docker
+sudo journalctl -u hushdns | grep -A1 "setup token" # systemd
 ```
 
 Unter `/admin` wird dieser Token zusammen mit dem neuen Passwort eingegeben. Nach erfolgreicher Einrichtung ist der Token verbraucht und wird nicht mehr erzeugt. Alternativ kann das initiale Passwort per `DNS_ADMIN_PASSWORD` gesetzt werden (dann ist kein Token nötig).
@@ -199,17 +199,17 @@ Das Passwort wird nur überschrieben, wenn **beide** Variablen gesetzt sind; dab
 #   - DNS_RESET_ADMIN_PASSWORD=true
 docker compose up -d
 
-# systemd: in /etc/default/dns-blocker ergänzen
+# systemd: in /etc/default/hushdns ergänzen
 #   DNS_ADMIN_PASSWORD=neues-sicheres-passwort
 #   DNS_RESET_ADMIN_PASSWORD=true
-sudo systemctl restart dns-blocker
+sudo systemctl restart hushdns
 ```
 
 Danach **beide Zeilen wieder entfernen** und den Dienst erneut starten, sonst wird das Passwort bei jedem Neustart zurückgesetzt.
 
 ### Betrieb hinter einem Reverse Proxy
 
-Standardmäßig wertet `dns-blocker` **keine** Header wie `X-Forwarded-For` oder `X-Real-IP` aus, da jeder Client sie fälschen könnte (relevant für Login-Sperren und IP+MAC-Zuordnung). Läuft ein Reverse Proxy (nginx, Caddy, Traefik) **auf demselben Host**, `--trust-proxy-headers` bzw. `DNS_TRUST_PROXY_HEADERS=true` setzen: Dann werden diese Header ausschließlich von Verbindungen mit Loopback-Absender (`127.0.0.1` / `::1`) übernommen. Der Proxy muss den Header selbst setzen und eingehende Werte überschreiben, z. B. bei nginx:
+Standardmäßig wertet `hushdns` **keine** Header wie `X-Forwarded-For` oder `X-Real-IP` aus, da jeder Client sie fälschen könnte (relevant für Login-Sperren und IP+MAC-Zuordnung). Läuft ein Reverse Proxy (nginx, Caddy, Traefik) **auf demselben Host**, `--trust-proxy-headers` bzw. `DNS_TRUST_PROXY_HEADERS=true` setzen: Dann werden diese Header ausschließlich von Verbindungen mit Loopback-Absender (`127.0.0.1` / `::1`) übernommen. Der Proxy muss den Header selbst setzen und eingehende Werte überschreiben, z. B. bei nginx:
 
 ```nginx
 proxy_set_header X-Forwarded-For $remote_addr;
@@ -229,6 +229,24 @@ curl -fsS http://127.0.0.1:8080/api/health
 Das Docker-Image nutzt den Endpunkt für seinen `HEALTHCHECK`. Unter systemd kann er z. B. von einem externen Monitoring oder einem Timer abgefragt werden.
 
 Detaillierte DNS-Kennzahlen (Anfragen gesamt, blockiert, Cache-Treffer, Serve-Stale, Prefetches, mittlere Upstream-Latenz) liefert `GET /api/admin/metrics`. Dieser Endpunkt erfordert eine Admin-Anmeldung, weil Anfragevolumen Rückschlüsse auf die Nutzung des Netzwerks erlauben.
+
+### Umstieg von `dns-blocker` auf `hushdns`
+
+Das Projekt hieß früher `dns-blocker`. Beim Umstieg auf `hushdns` gilt:
+
+- **Datenbank:** Liegt im selben Verzeichnis noch eine `dns_blocker.db` (samt `-wal`/`-shm`) und existiert `hushdns.db` noch nicht, benennt `hushdns` sie beim ersten Start automatisch um. Das betrifft Docker (`/data`) und Binary-Installationen mit Standardpfad. Ein eigener `--db-path` / `DNS_DB_PATH` wird nicht angefasst.
+- **systemd:** Unit, Benutzer und Datenverzeichnis heißen jetzt `hushdns`. Einmalig umziehen:
+  ```bash
+  sudo systemctl disable --now dns-blocker
+  sudo mv /var/lib/dns-blocker /var/lib/hushdns     # Datenbank wird beim Start umbenannt
+  sudo mv /etc/default/dns-blocker /etc/default/hushdns 2>/dev/null || true
+  sudo useradd --system --no-create-home --shell /usr/sbin/nologin hushdns
+  sudo chown -R hushdns:hushdns /var/lib/hushdns
+  # danach Binary und Unit wie in Option C installieren und starten
+  ```
+- **Docker:** Image `ghcr.io/<owner>/hushdns`, Container- und Servicename `hushdns`. Das `/data`-Volume kann unverändert weiterverwendet werden.
+- **Umgebungsvariablen** (`DNS_PORT`, `DNS_ADMIN_PASSWORD`, …) bleiben gleich.
+- **Admin-Anmeldung:** Das Session-Cookie heißt jetzt `hushdns_session`; alle Admins müssen sich nach dem Update einmal neu anmelden.
 
 ### Update vom älteren Root-Container
 
@@ -253,7 +271,7 @@ Alle Optionen stammen direkt aus [`crates/app/src/main.rs`](crates/app/src/main.
 | `--listen-addr <IP>` | `DNS_LISTEN_ADDR` | `0.0.0.0` | `0.0.0.0` | Listen-IP für DNS-Server & Web-UI |
 | `-d, --dns-port <PORT>` | `DNS_PORT` | `5335` | `53` | DNS-Port (UDP & TCP) |
 | `-w, --web-port <PORT>` | `WEB_PORT` | `8080` | `8080` | HTTP-Port für Portal, Admin-Panel & API |
-| `--db-path <PFAD>` | `DNS_DB_PATH` | `dns_blocker.db` | `/data/dns_blocker.db` (Docker)<br>`/var/lib/dns-blocker/dns_blocker.db` (systemd) | Pfad zur SQLite-Datenbankdatei (WAL-Modus) |
+| `--db-path <PFAD>` | `DNS_DB_PATH` | `hushdns.db` | `/data/hushdns.db` (Docker)<br>`/var/lib/hushdns/hushdns.db` (systemd) | Pfad zur SQLite-Datenbankdatei (WAL-Modus) |
 | `-u, --upstream <URL,...>` | `DNS_UPSTREAMS` | `https://doh.dns.sb/dns-query,udp://185.222.222.222:53` | `https://doh.dns.sb/dns-query,udp://185.222.222.222:53` | Kommagetrennte Upstream-Server (`https://` DoH, `quic://`/`doq://` DoQ, `udp://`). Bei bereits bestehender DB wird die im Admin-Panel gespeicherte Konfiguration (`upstreams_json`) bevorzugt. |
 | `--admin-password <PW>` | `DNS_ADMIN_PASSWORD` | *nicht gesetzt* | *optional* | Initiales Admin-Passwort (PBKDF2-HMAC-SHA256). Wird **nur beim ersten Start** übernommen, solange noch kein Passwort existiert; bei späteren Starts wird es ignoriert. **Bevorzugt die ENV-Variable verwenden:** CLI-Argumente sind für alle Nutzer des Systems in der Prozessliste sichtbar. Fehlgeschlagene Logins und Einrichtungsversuche werden pro Client-IP nach 5 Versuchen für 15 Minuten gesperrt (HTTP 429). |
 | `--reset-admin-password` | `DNS_RESET_ADMIN_PASSWORD` | `false` | `false` | Passwort-Wiederherstellung: überschreibt ein bestehendes Admin-Passwort mit `DNS_ADMIN_PASSWORD` und meldet alle Admin-Sitzungen ab. Nach dem Neustart wieder entfernen. |
@@ -263,9 +281,9 @@ Alle Optionen stammen direkt aus [`crates/app/src/main.rs`](crates/app/src/main.
 | `--serve-stale-window-secs <S>` | `DNS_SERVE_STALE_WINDOW_SECS` | `86400` | `86400` | Wie lange nach Ablauf ein Eintrag noch „stale“ ausgeliefert werden darf (Sekunden). |
 | `--prefetch <true\|false>` | `DNS_PREFETCH` | `true` | `true` | Häufig genutzte Cache-Einträge kurz vor Ablauf im Hintergrund erneuern. |
 | `--race-upstreams` | `DNS_RACE_UPSTREAMS` | `false` | `false` | Cache-Misses parallel an die ersten zwei Upstreams senden und die erste gültige Antwort nutzen. Schneller, verdoppelt aber den Upstream-Verkehr bei Cache-Misses. |
-| – | `RUST_LOG` | `dns_blocker=info,dns_blocker_core=info,dns_blocker_api=info` | – | Log-Level-Filter via `tracing-subscriber` |
+| – | `RUST_LOG` | `hushdns=info,hushdns_core=info,hushdns_api=info` | – | Log-Level-Filter via `tracing-subscriber` |
 
-Im Docker-Image sind `DNS_PORT=53`, `WEB_PORT=8080` und `DNS_DB_PATH=/data/dns_blocker.db` als Umgebungsvariablen vorbelegt und lassen sich per `-e` bzw. `environment:` überschreiben.
+Im Docker-Image sind `DNS_PORT=53`, `WEB_PORT=8080` und `DNS_DB_PATH=/data/hushdns.db` als Umgebungsvariablen vorbelegt und lassen sich per `-e` bzw. `environment:` überschreiben.
 
 ---
 
@@ -284,7 +302,7 @@ Im Docker-Image sind `DNS_PORT=53`, `WEB_PORT=8080` und `DNS_DB_PATH=/data/dns_b
 | **macOS** | `x86_64` | `x86_64-apple-darwin` | `macos-latest` | `.tar.gz` | Intel Macs |
 | **Windows** | `x86_64` | `x86_64-pc-windows-msvc` | `windows-latest` | `.zip` | Windows 10/11, Windows Server |
 
-### Multi-Arch Docker-Images (`ghcr.io/<owner>/dns_blocker`)
+### Multi-Arch Docker-Images (`ghcr.io/<owner>/hushdns`)
 
 | Docker-Plattform | Architektur | Einsatzbereich |
 | :--- | :--- | :--- |

@@ -1,24 +1,24 @@
 use clap::Parser;
-use dns_blocker_api::auth::{generate_session_token, hash_password, SetupToken};
-use dns_blocker_api::db::Database;
-use dns_blocker_api::routes::{reload_all_filters, sync_bypasses, sync_local_dns, AppState};
-use dns_blocker_core::arp::ArpTable;
-use dns_blocker_core::bypass::BypassManager;
-use dns_blocker_core::filter::FilterEngine;
-use dns_blocker_core::local_dns::LocalDnsStore;
-use dns_blocker_core::server::DnsServer;
-use dns_blocker_core::upstream::{UpstreamResolver, DEFAULT_DNS_SB_DOH};
+use hushdns_api::auth::{generate_session_token, hash_password, SetupToken};
+use hushdns_api::db::Database;
+use hushdns_api::routes::{reload_all_filters, sync_bypasses, sync_local_dns, AppState};
+use hushdns_core::arp::ArpTable;
+use hushdns_core::bypass::BypassManager;
+use hushdns_core::filter::FilterEngine;
+use hushdns_core::local_dns::LocalDnsStore;
+use hushdns_core::server::DnsServer;
+use hushdns_core::upstream::{UpstreamResolver, DEFAULT_DNS_SB_DOH};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "dns-blocker",
+    name = "hushdns",
     author,
     version,
-    about = "High-performance Rust DNS Blocker with DoH, DoQ & Embedded Web Dashboard"
+    about = "High-performance Rust hushdns with DoH, DoQ & Embedded Web Dashboard"
 )]
 struct Args {
     /// Listen address for DNS & Web UI
@@ -34,7 +34,7 @@ struct Args {
     web_port: u16,
 
     /// Path to SQLite database file
-    #[arg(long, default_value = "dns_blocker.db", env = "DNS_DB_PATH")]
+    #[arg(long, default_value = "hushdns.db", env = "DNS_DB_PATH")]
     db_path: PathBuf,
 
     /// Upstream DNS servers in priority order (supports https:// DoH, quic:// DoQ, udp://)
@@ -100,19 +100,26 @@ struct Args {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "dns_blocker=info,dns_blocker_core=info,dns_blocker_api=info".into()
-            }),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "hushdns=info,hushdns_core=info,hushdns_api=info".into()),
         )
         .init();
 
     let args = Args::parse();
 
     info!(
-        "Starting DNS Blocker | DNS: {}:{} | Web UI: http://{}:{}",
+        "Starting hushdns | DNS: {}:{} | Web UI: http://{}:{}",
         args.listen_addr, args.dns_port, args.listen_addr, args.web_port
     );
 
+    match migrate_legacy_db_file(&args.db_path) {
+        Ok(true) => warn!(
+            "Renamed legacy database dns_blocker.db to {} (project renamed to hushdns)",
+            args.db_path.display()
+        ),
+        Ok(false) => {}
+        Err(e) => warn!("Could not rename legacy database dns_blocker.db: {e}"),
+    }
     let db = Database::open(&args.db_path)?;
 
     if args.trust_proxy_headers {
@@ -221,9 +228,9 @@ async fn main() -> anyhow::Result<()> {
         bypass,
         arp,
         local_dns,
-        login_throttle: Arc::new(dns_blocker_api::auth::LoginThrottle::new()),
+        login_throttle: Arc::new(hushdns_api::auth::LoginThrottle::new()),
         trust_proxy_headers: args.trust_proxy_headers,
-        bypass_request_limiter: Arc::new(dns_blocker_api::auth::RateLimiter::for_bypass_requests()),
+        bypass_request_limiter: Arc::new(hushdns_api::auth::RateLimiter::for_bypass_requests()),
         setup_token: Arc::new(SetupToken::new(setup_token)),
     };
 
@@ -231,7 +238,7 @@ async fn main() -> anyhow::Result<()> {
     let web_addr = SocketAddr::new(args.listen_addr, args.web_port);
 
     let dns_task = tokio::spawn(async move { dns_server.run(dns_addr).await });
-    let web_task = tokio::spawn(async move { dns_blocker_api::serve(web_addr, api_state).await });
+    let web_task = tokio::spawn(async move { hushdns_api::serve(web_addr, api_state).await });
 
     tokio::select! {
         res = dns_task => res??,
@@ -329,6 +336,31 @@ fn spawn_maintenance_task(db: Database, filter: Arc<FilterEngine>, skip_initial_
     });
 }
 
+/// Default database file name before the project was renamed to hushdns.
+const LEGACY_DB_FILE_NAME: &str = "dns_blocker.db";
+
+/// If the configured database `.../hushdns.db` does not exist yet but a legacy
+/// `.../dns_blocker.db` sits in the same directory, move it (with its WAL/SHM
+/// side files) so existing installs keep their data after the rename.
+/// Side files are moved before the main file, so an interruption never leaves
+/// the main file separated from its write-ahead log.
+fn migrate_legacy_db_file(path: &Path) -> std::io::Result<bool> {
+    if path.exists() || path.file_name() != Some(std::ffi::OsStr::new("hushdns.db")) {
+        return Ok(false);
+    }
+    let legacy = path.with_file_name(LEGACY_DB_FILE_NAME);
+    if !legacy.exists() {
+        return Ok(false);
+    }
+    for suffix in ["-wal", "-shm", ""] {
+        let from = PathBuf::from(format!("{}{suffix}", legacy.display()));
+        if from.exists() {
+            std::fs::rename(&from, PathBuf::from(format!("{}{suffix}", path.display())))?;
+        }
+    }
+    Ok(true)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum PasswordAction {
     None,
@@ -371,9 +403,9 @@ mod tests {
 
     #[test]
     fn trust_proxy_headers_defaults_off_and_parses_flag() {
-        let args = Args::try_parse_from(["dns-blocker"]).unwrap();
+        let args = Args::try_parse_from(["hushdns"]).unwrap();
         assert!(!args.trust_proxy_headers);
-        let args = Args::try_parse_from(["dns-blocker", "--trust-proxy-headers"]).unwrap();
+        let args = Args::try_parse_from(["hushdns", "--trust-proxy-headers"]).unwrap();
         assert!(args.trust_proxy_headers);
     }
 
@@ -399,7 +431,7 @@ mod tests {
 
     #[test]
     fn env_password_is_applied_only_on_first_start() {
-        use dns_blocker_api::auth::verify_password;
+        use hushdns_api::auth::verify_password;
         let db = Database::open(":memory:").unwrap();
 
         assert_eq!(
@@ -418,7 +450,7 @@ mod tests {
 
     #[test]
     fn explicit_reset_overwrites_and_revokes_sessions() {
-        use dns_blocker_api::auth::verify_password;
+        use hushdns_api::auth::verify_password;
         let db = Database::open(":memory:").unwrap();
         apply_admin_password(&db, Some("first-pass"), false).unwrap();
         db.create_session("s1", 24).unwrap();
@@ -455,12 +487,12 @@ mod tests {
 
     #[test]
     fn answer_tuning_flags_parse_with_safe_defaults() {
-        let a = Args::try_parse_from(["dns-blocker"]).unwrap();
+        let a = Args::try_parse_from(["hushdns"]).unwrap();
         assert!(a.serve_stale && a.prefetch && !a.race_upstreams);
         assert_eq!(a.serve_stale_window_secs, 86_400);
 
         let a = Args::try_parse_from([
-            "dns-blocker",
+            "hushdns",
             "--serve-stale",
             "false",
             "--prefetch",
@@ -477,12 +509,56 @@ mod tests {
     #[test]
     fn serve_stale_window_is_capped_at_seven_days() {
         let parse = |v: &str| {
-            Args::try_parse_from(["dns-blocker", "--serve-stale-window-secs", v])
+            Args::try_parse_from(["hushdns", "--serve-stale-window-secs", v])
                 .map(|a| a.serve_stale_window_secs)
         };
         assert_eq!(parse("0").unwrap(), 0);
         assert_eq!(parse("604800").unwrap(), 604_800);
         assert!(parse("604801").is_err());
         assert!(parse("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn legacy_database_is_moved_to_the_new_name() {
+        let dir = std::env::temp_dir().join(format!("hushdns-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [
+            ("dns_blocker.db", "main"),
+            ("dns_blocker.db-wal", "wal"),
+            ("dns_blocker.db-shm", "shm"),
+        ] {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        let target = dir.join("hushdns.db");
+
+        assert!(migrate_legacy_db_file(&target).unwrap());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "main");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hushdns.db-wal")).unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hushdns.db-shm")).unwrap(),
+            "shm"
+        );
+        assert!(!dir.join("dns_blocker.db").exists());
+
+        // Second start: nothing left to migrate, existing data untouched
+        assert!(!migrate_legacy_db_file(&target).unwrap());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "main");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_database_paths_are_never_touched() {
+        let dir =
+            std::env::temp_dir().join(format!("hushdns-migrate-custom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dns_blocker.db"), "legacy").unwrap();
+        assert!(!migrate_legacy_db_file(&dir.join("custom.db")).unwrap());
+        assert!(dir.join("dns_blocker.db").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

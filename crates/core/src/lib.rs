@@ -1,4 +1,4 @@
-//! DNS Blocker Core Engine
+//! hushdns Core Engine
 //! High-performance filtering, caching, and upstream forwarding.
 
 pub mod arp;

@@ -45,8 +45,8 @@ COPY crates ./crates
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
 # Build natively for the active Buildx target platform (no hardcoded --target)
-RUN cargo build --release --locked --bin dns-blocker && \
-    strip /app/target/release/dns-blocker
+RUN cargo build --release --locked --bin hushdns && \
+    strip /app/target/release/hushdns
 
 # ==============================================================================
 # Stage 3: Minimal Alpine Runtime Image (non-root, roadmap 3i)
@@ -59,7 +59,7 @@ FROM ${ALPINE_IMAGE} AS runtime
 ARG APP_UID=10053
 ARG APP_GID=10053
 
-COPY --from=backend-builder /app/target/release/dns-blocker /usr/local/bin/dns-blocker
+COPY --from=backend-builder /app/target/release/hushdns /usr/local/bin/hushdns
 
 # Port 53 as non-root -- two cases:
 #
@@ -83,12 +83,12 @@ COPY --from=backend-builder /app/target/release/dns-blocker /usr/local/bin/dns-b
 # xattrs. libcap-setcap is removed again in the same layer.
 RUN apk add --no-cache ca-certificates tzdata libgcc && \
     apk add --no-cache --virtual .setcap libcap-setcap && \
-    setcap cap_net_bind_service=+ep /usr/local/bin/dns-blocker && \
+    setcap cap_net_bind_service=+ep /usr/local/bin/hushdns && \
     apk del --no-cache .setcap && \
-    addgroup -S -g "${APP_GID}" dnsblocker && \
-    adduser -S -D -H -u "${APP_UID}" -G dnsblocker -h /data -s /sbin/nologin dnsblocker && \
+    addgroup -S -g "${APP_GID}" hushdns && \
+    adduser -S -D -H -u "${APP_UID}" -G hushdns -h /data -s /sbin/nologin hushdns && \
     mkdir -p /data && \
-    chown dnsblocker:dnsblocker /data && \
+    chown hushdns:hushdns /data && \
     chmod 0750 /data
 
 # Numeric so runtimes (e.g. Kubernetes runAsNonRoot) can verify non-root.
@@ -104,7 +104,7 @@ VOLUME ["/data"]
 # DNS_PORT / WEB_PORT / DNS_DB_PATH from `docker run -e` or compose.
 ENV DNS_PORT=53 \
     WEB_PORT=8080 \
-    DNS_DB_PATH=/data/dns_blocker.db
+    DNS_DB_PATH=/data/hushdns.db
 
 # DNS (UDP & TCP) and Embedded Web Dashboard / API
 EXPOSE 53/udp 53/tcp 8080/tcp
@@ -117,4 +117,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
         case "$addr" in 0.0.0.0) addr=127.0.0.1 ;; ::) addr="[::1]" ;; *:*) addr="[$addr]" ;; esac; \
         wget -q -T 4 -O /dev/null "http://${addr}:${WEB_PORT:-8080}/api/health" || exit 1
 
-ENTRYPOINT ["/usr/local/bin/dns-blocker"]
+ENTRYPOINT ["/usr/local/bin/hushdns"]

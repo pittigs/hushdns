@@ -1,8 +1,8 @@
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
-use dns_blocker_core::bypass::ClientBypass;
-use dns_blocker_core::local_dns::LocalDnsRecord;
-use dns_blocker_core::server::{QueryEvent, QueryStatus};
+use hushdns_core::bypass::ClientBypass;
+use hushdns_core::local_dns::LocalDnsRecord;
+use hushdns_core::server::{QueryEvent, QueryStatus};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1446,7 +1446,7 @@ mod tests {
     fn temp_db_path(label: &str) -> std::path::PathBuf {
         let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "dns_blocker_db_{}_{}_{}.db",
+            "hushdns_db_{}_{}_{}.db",
             label,
             std::process::id(),
             n
@@ -2106,8 +2106,7 @@ mod bench {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1_500_000);
-        let path =
-            std::env::temp_dir().join(format!("dns_blocker_bench_{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("hushdns_bench_{}.db", std::process::id()));
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

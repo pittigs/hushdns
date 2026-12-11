@@ -1,28 +1,28 @@
 [Unit]
-Description=DNS Blocker (High-Performance Rust DNS Filter with DoH/DoQ & Web UI)
+Description=hushdns (High-Performance Rust DNS Filter with DoH/DoQ & Web UI)
 Documentation=https://github.com/hagezi/dns-blocklists
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=dnsblocker
-Group=dnsblocker
-# Legt /var/lib/dns-blocker an, setzt Eigentümer auf User/Group und macht das
+User=hushdns
+Group=hushdns
+# Legt /var/lib/hushdns an, setzt Eigentümer auf User/Group und macht das
 # Verzeichnis trotz ProtectSystem=strict beschreibbar (ReadWritePaths entfällt).
-StateDirectory=dns-blocker
+StateDirectory=hushdns
 StateDirectoryMode=0750
-WorkingDirectory=/var/lib/dns-blocker
+WorkingDirectory=/var/lib/hushdns
 UMask=0077
 
 # Optional: Umgebungsvariablen wie DNS_UPSTREAMS, DNS_ADMIN_PASSWORD oder RUST_LOG
-EnvironmentFile=-/etc/default/dns-blocker
+EnvironmentFile=-/etc/default/hushdns
 
-ExecStart=/usr/local/bin/dns-blocker \
+ExecStart=/usr/local/bin/hushdns \
   --listen-addr 0.0.0.0 \
   --dns-port 53 \
   --web-port 8080 \
-  --db-path /var/lib/dns-blocker/dns_blocker.db
+  --db-path /var/lib/hushdns/hushdns.db
 
 Restart=on-failure
 RestartSec=3s

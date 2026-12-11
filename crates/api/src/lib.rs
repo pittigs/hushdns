@@ -1,4 +1,4 @@
-//! DNS Blocker API, SQLite Storage, Auth & Embedded Web UI
+//! hushdns API, SQLite Storage, Auth & Embedded Web UI
 
 pub mod auth;
 pub mod db;
