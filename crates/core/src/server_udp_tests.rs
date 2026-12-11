@@ -4,7 +4,19 @@
 use super::*;
 use crate::bypass::ClientBypass;
 use crate::local_dns::LocalDnsRecord;
-use crate::test_support::{first_a, query_packet, udp_exchange, Behavior, FakeUpstream};
+use crate::test_support::{
+    first_a, query_packet, udp_exchange, wait_until, Behavior, FakeUpstream,
+};
+use std::time::Duration;
+
+pub(crate) fn resolver(upstreams: &[&FakeUpstream]) -> Arc<UpstreamResolver> {
+    let urls: Vec<String> = upstreams.iter().map(|u| u.url()).collect();
+    Arc::new(
+        UpstreamResolver::new(&urls)
+            .unwrap()
+            .with_udp_timeout(std::time::Duration::from_millis(300)),
+    )
+}
 
 pub(crate) struct TestServer {
     pub(crate) server: Arc<DnsServer>,
@@ -22,11 +34,7 @@ impl Drop for TestServer {
 
 impl TestServer {
     pub(crate) async fn start(upstreams: &[&FakeUpstream]) -> Self {
-        let urls: Vec<String> = upstreams.iter().map(|u| u.url()).collect();
-        let resolver = UpstreamResolver::new(&urls)
-            .unwrap()
-            .with_udp_timeout(std::time::Duration::from_millis(300));
-        Self::start_with(Arc::new(resolver), |_| {}).await
+        Self::start_with(resolver(upstreams), |_| {}).await
     }
 
     pub(crate) async fn start_with(
@@ -219,4 +227,103 @@ async fn metrics_count_every_outcome() {
         m.upstream_latency_ms_avg
     );
     assert_eq!((m.stale_served, m.prefetches), (0, 0));
+}
+
+/// Server with 1s minimum cache TTL; prefetch after 2 hits in the last 50%
+/// of the TTL (wide window keeps timing-based tests robust).
+async fn prefetch_server(up: &FakeUpstream) -> TestServer {
+    TestServer::start_with(resolver(&[up]), |s| {
+        s.cache().set_min_ttl(1);
+        s.set_prefetch_tuning(2, 50);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn prefetch_refreshes_popular_entry_before_expiry() {
+    let up = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 2)).await;
+    let ts = prefetch_server(&up).await;
+
+    ts.query("pop.example.", 1).await; // miss -> upstream #1
+    ts.query("pop.example.", 2).await; // hit 1, early in TTL: no prefetch
+    assert_eq!(up.queries(), 1);
+    assert_eq!(ts.server.metrics().prefetches, 0);
+
+    tokio::time::sleep(Duration::from_millis(1200)).await; // < 50% of 2s left
+    let resp = ts.query("pop.example.", 3).await; // hit 2 in window: prefetch
+    assert_eq!(
+        first_a(&resp).as_deref(),
+        Some("1.1.1.1"),
+        "served from cache"
+    );
+    assert!(wait_until(Duration::from_secs(2), || up.queries() == 2).await);
+    assert_eq!(ts.server.metrics().prefetches, 1);
+
+    // Original entry would have expired at 2s; the refreshed one is still fresh.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    ts.query("pop.example.", 4).await;
+    assert_eq!(up.queries(), 2, "served from the prefetched entry");
+    let m = ts.server.metrics();
+    assert_eq!((m.cache_misses, m.cache_hits, m.prefetches), (1, 3, 1));
+}
+
+#[tokio::test]
+async fn prefetch_needs_enough_hits() {
+    let up = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 2)).await;
+    let ts = prefetch_server(&up).await;
+    ts.server.set_prefetch_tuning(3, 50);
+
+    ts.query("rare.example.", 1).await; // miss
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    ts.query("rare.example.", 2).await; // hit 1
+    ts.query("rare.example.", 3).await; // hit 2 < 3
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(up.queries(), 1);
+    assert_eq!(ts.server.metrics().prefetches, 0);
+}
+
+#[tokio::test]
+async fn prefetch_can_be_disabled() {
+    let up = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 2)).await;
+    let ts = prefetch_server(&up).await;
+    ts.server.set_prefetch(false);
+
+    ts.query("off.example.", 1).await;
+    ts.query("off.example.", 2).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    ts.query("off.example.", 3).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(up.queries(), 1);
+    assert_eq!(ts.server.metrics().prefetches, 0);
+}
+
+#[tokio::test]
+async fn at_most_one_prefetch_in_flight_per_key() {
+    // Slow upstream so the first refresh is still running while more hits arrive.
+    let up = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 2)).await;
+    let ts = prefetch_server(&up).await;
+
+    ts.query("busy.example.", 1).await; // miss
+    up.set_behavior(Behavior::answer_after(
+        [1, 1, 1, 1],
+        2,
+        Duration::from_millis(400),
+    ));
+    ts.query("busy.example.", 2).await; // hit 1
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let handles: Vec<_> = (10..20u16)
+        .map(|id| {
+            let pkt = query_packet("busy.example.", RecordType::A, id);
+            let addr = ts.addr;
+            tokio::spawn(async move { udp_exchange(addr, &pkt).await })
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(first_a(&h.await.unwrap()).as_deref(), Some("1.1.1.1"));
+    }
+    assert!(wait_until(Duration::from_secs(2), || up.queries() == 2).await);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(up.queries(), 2, "only one refresh for ten in-window hits");
+    assert_eq!(ts.server.metrics().prefetches, 1);
 }
