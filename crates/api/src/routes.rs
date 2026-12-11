@@ -67,6 +67,15 @@ struct AuthPasswordPayload {
 }
 
 #[derive(Deserialize)]
+struct ChangePasswordPayload {
+    current_password: String,
+    new_password: String,
+}
+
+/// Minimum admin password length (setup and change).
+const MIN_PASSWORD_LEN: usize = 6;
+
+#[derive(Deserialize)]
 struct AuthSetupPayload {
     password: String,
     /// One-time token printed to the server log on first start.
@@ -244,6 +253,7 @@ pub fn build_router(state: AppState) -> Router {
             get(admin_get_upstreams).post(admin_set_upstreams),
         )
         .route("/api/admin/upstreams/test", post(admin_test_upstream))
+        .route("/api/admin/password", post(admin_change_password))
         .route("/api/ws", get(ws_handler))
         .fallback(static_handler)
         .with_state(state)
@@ -434,7 +444,7 @@ async fn auth_setup(
         warn!("Rejected admin setup from {throttle_key}: missing or invalid setup token");
         return Err(StatusCode::FORBIDDEN.into());
     }
-    if payload.password.len() < 6 {
+    if payload.password.len() < MIN_PASSWORD_LEN {
         return Err(StatusCode::BAD_REQUEST.into());
     }
 
@@ -496,6 +506,50 @@ async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Respo
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
     resp
+}
+
+/// Change the admin password. Wrong current password answers 403 (not 401,
+/// which the frontend treats as an expired session) and counts toward the
+/// per-IP login throttle. On success every session is revoked and the
+/// caller gets a fresh session cookie.
+async fn admin_change_password(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<ChangePasswordPayload>,
+) -> Result<Response, AppError> {
+    ensure_admin(&state, &headers).await?;
+
+    let throttle_key = extract_client_ip(&headers, peer);
+    let now = std::time::Instant::now();
+    if !state.login_throttle.is_allowed(&throttle_key, now) {
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
+    }
+    if payload.new_password.len() < MIN_PASSWORD_LEN {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+
+    let stored = state
+        .db
+        .call(|db| db.get_setting("admin_password_hash"))
+        .await?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if !check_password(payload.current_password, stored).await? {
+        state.login_throttle.record_failure(&throttle_key, now);
+        warn!("Rejected admin password change from {throttle_key}: wrong current password");
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    state.login_throttle.reset(&throttle_key);
+
+    let new_password = payload.new_password;
+    let hash = tokio::task::spawn_blocking(move || hash_password(&new_password)).await??;
+    let revoked = state
+        .db
+        .call(move |db| db.replace_admin_password(&hash))
+        .await?;
+    info!("Admin password changed; {revoked} session(s) logged out");
+
+    new_session_response(&state, "Passwort geändert").await
 }
 
 // --- Public User Portal Handlers ---
@@ -1686,6 +1740,158 @@ mod tests {
             .unwrap();
         let list = json_body(app.oneshot(req).await.unwrap()).await;
         assert_eq!(list[0]["mac_verified"], false);
+    }
+
+    fn password_request(cookie: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/password")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::COOKIE,
+                format!("{}={cookie}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .extension(ConnectInfo(SocketAddr::from(([192, 168, 1, 60], 50000))))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn stats_request(cookie: &str) -> Request<Body> {
+        Request::builder()
+            .uri("/api/stats")
+            .header(
+                header::COOKIE,
+                format!("{}={cookie}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn session_from_set_cookie(resp: &Response) -> String {
+        let raw = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("session cookie")
+            .to_str()
+            .unwrap();
+        let prefix = format!("{}=", crate::auth::SESSION_COOKIE_NAME);
+        raw.split(';')
+            .next()
+            .unwrap()
+            .strip_prefix(&prefix)
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_change_password_flow() {
+        let (state, token) = test_app_state();
+        state
+            .db
+            .set_setting("admin_password_hash", &hash_password("old-secret").unwrap())
+            .unwrap();
+        let other_session = "second_device_session";
+        state.db.create_session(other_session, 24).unwrap();
+        let app = build_router(state.clone());
+
+        // Not logged in -> 401
+        let resp = app
+            .clone()
+            .oneshot(password_request(
+                "bogus",
+                r#"{"current_password":"old-secret","new_password":"new-secret"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong current password -> 403 (not 401) and the session survives
+        let resp = app
+            .clone()
+            .oneshot(password_request(
+                &token,
+                r#"{"current_password":"nope","new_password":"new-secret"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = app.clone().oneshot(stats_request(&token)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // New password too short -> 400
+        let resp = app
+            .clone()
+            .oneshot(password_request(
+                &token,
+                r#"{"current_password":"old-secret","new_password":"short"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Success -> 200 with a fresh cookie
+        let resp = app
+            .clone()
+            .oneshot(password_request(
+                &token,
+                r#"{"current_password":"old-secret","new_password":"new-secret"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let new_token = session_from_set_cookie(&resp);
+        let body = json_body(resp).await;
+        assert_eq!(body["ok"], true);
+        assert!(body["message"].is_string());
+        assert_ne!(new_token, token);
+
+        // All old sessions are gone, the new one works
+        for old in [token.as_str(), other_session] {
+            let resp = app.clone().oneshot(stats_request(old)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let resp = app
+            .clone()
+            .oneshot(stats_request(&new_token))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let stored = state
+            .db
+            .get_setting("admin_password_hash")
+            .unwrap()
+            .unwrap();
+        assert!(verify_password("new-secret", &stored));
+        assert!(!verify_password("old-secret", &stored));
+    }
+
+    #[tokio::test]
+    async fn test_change_password_wrong_current_is_throttled() {
+        let (state, token) = test_app_state();
+        state
+            .db
+            .set_setting("admin_password_hash", &hash_password("old-secret").unwrap())
+            .unwrap();
+        let app = build_router(state);
+        let wrong = r#"{"current_password":"guess","new_password":"new-secret"}"#;
+        for _ in 0..crate::auth::LOGIN_MAX_FAILURES {
+            let resp = app
+                .clone()
+                .oneshot(password_request(&token, wrong))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        // Locked out, even with the right password
+        let resp = app
+            .oneshot(password_request(
+                &token,
+                r#"{"current_password":"old-secret","new_password":"new-secret"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     fn ws_request(uri: &str, cookie: Option<&str>) -> Request<Body> {

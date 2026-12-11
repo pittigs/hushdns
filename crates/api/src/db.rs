@@ -765,6 +765,21 @@ impl Database {
         Ok(conn.execute("DELETE FROM admin_sessions", [])?)
     }
 
+    /// Replace the admin password hash and log out every session in one
+    /// transaction. Returns the number of revoked sessions.
+    pub fn replace_admin_password(&self, hash: &str) -> Result<usize> {
+        let mut conn = self.writer();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('admin_password_hash', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![hash],
+        )?;
+        let revoked = tx.execute("DELETE FROM admin_sessions", [])?;
+        tx.commit()?;
+        Ok(revoked)
+    }
+
     // --- Client Bypasses ---
 
     pub fn list_active_bypasses(&self) -> Result<Vec<ClientBypass>> {
