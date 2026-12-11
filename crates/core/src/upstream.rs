@@ -180,19 +180,16 @@ impl UpstreamResolver {
     }
 
     /// Forward a raw DNS query packet to configured upstreams in order until one succeeds.
+    ///
+    /// "Succeeds" means a DNS reply arrived: any response code (NXDOMAIN,
+    /// SERVFAIL, ...) is passed through as-is and stops the failover. Only
+    /// transport failures (timeout, connection/HTTP error) move on to the next
+    /// upstream.
     pub async fn resolve(&self, query_packet: &[u8]) -> Result<(Vec<u8>, String)> {
         let mut last_err = anyhow!("No upstreams configured");
 
         for upstream in &self.upstreams {
-            let res = match upstream {
-                UpstreamProtocol::DoH { url } => self.query_doh(url, query_packet).await,
-                UpstreamProtocol::DoQ { host, port } => {
-                    self.query_doq(host, *port, query_packet).await
-                }
-                UpstreamProtocol::Udp { addr } => self.query_udp(*addr, query_packet).await,
-            };
-
-            match res {
+            match self.query_one(upstream, query_packet).await {
                 Ok(response) => return Ok((response, upstream.display_name())),
                 Err(err) => {
                     warn!("Upstream {} failed: {}", upstream.display_name(), err);
@@ -202,6 +199,14 @@ impl UpstreamResolver {
         }
 
         Err(last_err)
+    }
+
+    async fn query_one(&self, upstream: &UpstreamProtocol, query_packet: &[u8]) -> Result<Vec<u8>> {
+        match upstream {
+            UpstreamProtocol::DoH { url } => self.query_doh(url, query_packet).await,
+            UpstreamProtocol::DoQ { host, port } => self.query_doq(host, *port, query_packet).await,
+            UpstreamProtocol::Udp { addr } => self.query_udp(*addr, query_packet).await,
+        }
     }
 
     async fn query_doh(&self, url: &str, query_packet: &[u8]) -> Result<Vec<u8>> {
@@ -321,15 +326,29 @@ impl UpstreamResolver {
             "0.0.0.0:0"
         };
         let socket = UdpSocket::bind(bind_addr).await?;
-        socket.send_to(query_packet, addr).await?;
+        // connect() makes the kernel drop datagrams from any other source address.
+        socket.connect(addr).await?;
+        socket.send(query_packet).await?;
+
+        if query_packet.len() < 2 {
+            return Err(anyhow!("DNS query packet too short"));
+        }
+        let query_id = [query_packet[0], query_packet[1]];
 
         let mut buf = vec![0u8; 4096];
-        let (len, _) = tokio::time::timeout(self.udp_timeout, socket.recv_from(&mut buf))
-            .await
-            .context("UDP upstream timeout")??;
-
-        buf.truncate(len);
-        Ok(buf)
+        let deadline = tokio::time::Instant::now() + self.udp_timeout;
+        loop {
+            let len = tokio::time::timeout_at(deadline, socket.recv(&mut buf))
+                .await
+                .context("UDP upstream timeout")??;
+            // Ignore replies whose transaction ID does not match (late answers
+            // to an earlier query or off-path spoofing attempts).
+            if len >= 2 && buf[..2] == query_id {
+                buf.truncate(len);
+                return Ok(buf);
+            }
+            debug!("Ignoring UDP reply with mismatched ID from {}", addr);
+        }
     }
 }
 
@@ -468,5 +487,125 @@ mod tests {
         let (latency_ms, answers) = test_upstream(&upstream_str).await.unwrap();
         assert!(latency_ms >= 0.0);
         assert_eq!(answers, vec!["93.184.216.34".to_string()]);
+    }
+
+    use crate::test_support::{query_packet, Behavior, FakeUpstream};
+
+    fn resolver_for(ups: &[&FakeUpstream]) -> UpstreamResolver {
+        let urls: Vec<String> = ups.iter().map(|u| u.url()).collect();
+        UpstreamResolver::new(&urls)
+            .unwrap()
+            .with_udp_timeout(Duration::from_millis(200))
+    }
+
+    fn rcode(bytes: &[u8]) -> ResponseCode {
+        Message::from_vec(bytes).unwrap().response_code()
+    }
+
+    #[tokio::test]
+    async fn failover_silent_first_upstream_falls_back_to_second() {
+        let dead = FakeUpstream::start(Behavior::Silent).await;
+        let live = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 60)).await;
+        let r = resolver_for(&[&dead, &live]);
+
+        let (resp, name) = r
+            .resolve(&query_packet("a.example.", RecordType::A, 42))
+            .await
+            .unwrap();
+        assert_eq!(name, live.url());
+        assert_eq!(rcode(&resp), ResponseCode::NoError);
+        assert_eq!((dead.queries(), live.queries()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn failover_tries_upstreams_in_configured_order() {
+        let a = FakeUpstream::start(Behavior::Silent).await;
+        let b = FakeUpstream::start(Behavior::Silent).await;
+        let c = FakeUpstream::start(Behavior::answer([3, 3, 3, 3], 60)).await;
+        let d = FakeUpstream::start(Behavior::answer([4, 4, 4, 4], 60)).await;
+        let r = resolver_for(&[&a, &b, &c, &d]);
+
+        let (_, name) = r
+            .resolve(&query_packet("a.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, c.url());
+        assert_eq!(
+            (a.queries(), b.queries(), c.queries(), d.queries()),
+            (1, 1, 1, 0),
+            "stops at the first upstream that answers"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_healthy_upstream_is_used_and_later_ones_untouched() {
+        let a = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 60)).await;
+        let b = FakeUpstream::start(Behavior::answer([2, 2, 2, 2], 60)).await;
+        let r = resolver_for(&[&a, &b]);
+        let (_, name) = r
+            .resolve(&query_packet("a.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, a.url());
+        assert_eq!(b.queries(), 0);
+    }
+
+    #[tokio::test]
+    async fn nxdomain_is_passed_through_not_failed_over() {
+        let nx = FakeUpstream::start(Behavior::Rcode(ResponseCode::NXDomain)).await;
+        let other = FakeUpstream::start(Behavior::answer([2, 2, 2, 2], 60)).await;
+        let r = resolver_for(&[&nx, &other]);
+
+        let (resp, name) = r
+            .resolve(&query_packet("nope.example.", RecordType::A, 7))
+            .await
+            .unwrap();
+        assert_eq!(name, nx.url());
+        assert_eq!(rcode(&resp), ResponseCode::NXDomain);
+        assert_eq!(other.queries(), 0);
+    }
+
+    #[tokio::test]
+    async fn servfail_is_currently_passed_through_too() {
+        // Documented behaviour: any DNS reply ends failover; only transport
+        // errors move on to the next upstream.
+        let sf = FakeUpstream::start(Behavior::Rcode(ResponseCode::ServFail)).await;
+        let other = FakeUpstream::start(Behavior::answer([2, 2, 2, 2], 60)).await;
+        let r = resolver_for(&[&sf, &other]);
+        let (resp, _) = r
+            .resolve(&query_packet("x.example.", RecordType::A, 7))
+            .await
+            .unwrap();
+        assert_eq!(rcode(&resp), ResponseCode::ServFail);
+        assert_eq!(other.queries(), 0);
+    }
+
+    #[tokio::test]
+    async fn all_upstreams_failing_returns_error() {
+        let a = FakeUpstream::start(Behavior::Silent).await;
+        let b = FakeUpstream::start(Behavior::Silent).await;
+        let r = resolver_for(&[&a, &b]);
+        let err = r
+            .resolve(&query_packet("x.example.", RecordType::A, 7))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timeout"), "{err}");
+        assert_eq!((a.queries(), b.queries()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn udp_reply_with_wrong_id_is_ignored() {
+        let up = FakeUpstream::start(Behavior::WrongIdThenAnswer {
+            ip: Ipv4Addr::new(9, 9, 9, 9),
+        })
+        .await;
+        let r = resolver_for(&[&up]);
+        let (resp, _) = r
+            .resolve(&query_packet("x.example.", RecordType::A, 0x4242))
+            .await
+            .unwrap();
+        let msg = Message::from_vec(&resp).unwrap();
+        assert_eq!(msg.id(), 0x4242);
+        assert_eq!(msg.answers()[0].data().unwrap().to_string(), "9.9.9.9");
     }
 }
