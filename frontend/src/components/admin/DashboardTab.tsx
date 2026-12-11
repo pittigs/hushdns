@@ -105,18 +105,25 @@ function TimelineChart({ timeline }: { timeline: DashboardStats['timeline'] }) {
   return (
     <div className="relative">
       {/* Subtle Y-axis gridlines */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 bottom-6 flex flex-col justify-between">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 bottom-6 flex flex-col justify-between"
+      >
         {[maxVal, Math.round(maxVal / 2), 0].map((tick, idx) => (
           <div
             key={idx}
-            className="flex items-center gap-2 border-b border-dashed border-slate-800/80 pb-0.5 text-[10px] text-slate-500"
+            className="flex items-center gap-2 border-b border-dashed border-slate-800/80 pb-0.5 text-[10px] text-slate-400"
           >
             <span className="w-7 text-right font-mono">{tick}</span>
           </div>
         ))}
       </div>
 
-      <div className="ml-9 flex h-44 items-end gap-1.5 pt-2">
+      <div
+        role="img"
+        aria-label={`Anfragen pro Stunde: ${timeline.reduce((n, b) => n + b.total, 0)} gesamt, ${timeline.reduce((n, b) => n + b.blocked, 0)} blockiert`}
+        className="ml-9 flex h-44 items-end gap-1.5 pt-2"
+      >
         {timeline.map((bucket, idx) => {
           const totalH = bucket.total > 0 ? Math.max((bucket.total / maxVal) * 100, 6) : 2;
           const blockedPct = bucket.total > 0 ? (bucket.blocked / bucket.total) * 100 : 0;
@@ -140,7 +147,7 @@ function TimelineChart({ timeline }: { timeline: DashboardStats['timeline'] }) {
                   )}
                 </div>
               </div>
-              <span className="h-4 text-[10px] font-mono text-slate-500">
+              <span className="h-4 text-[10px] font-mono text-slate-400">
                 {showTick ? label : ''}
               </span>
             </div>
@@ -189,7 +196,7 @@ function TopListCard({
         {title}
       </h3>
       {items.length === 0 ? (
-        <p className="py-4 text-xs text-slate-500">Noch keine Daten</p>
+        <p className="py-4 text-xs text-slate-400">Noch keine Daten</p>
       ) : (
         <ul className="space-y-2">
           {items.map((item) => (

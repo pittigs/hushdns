@@ -41,16 +41,27 @@ export default function QueryLogTab({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative min-w-[240px] flex-1">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
+          <label htmlFor="query-search" className="sr-only">
+            Query-Log durchsuchen
+          </label>
+          <Search
+            className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400"
+            aria-hidden="true"
+          />
           <input
-            type="text"
+            id="query-search"
+            type="search"
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
             placeholder="Domain, IP oder MAC suchen…"
             className="w-full rounded-lg border border-slate-800 bg-slate-900 py-2 pl-9 pr-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
           />
         </div>
+        <label htmlFor="query-status-filter" className="sr-only">
+          Nach Status filtern
+        </label>
         <select
+          id="query-status-filter"
           value={statusFilter}
           onChange={(e) => onStatusFilterChange(e.target.value)}
           className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-200 focus:border-emerald-500 focus:outline-none"
@@ -81,7 +92,7 @@ export default function QueryLogTab({
           <tbody className="divide-y divide-slate-800/70">
             {queries.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                <td colSpan={7} className="px-4 py-8 text-center text-slate-400">
                   Keine Einträge gefunden.
                 </td>
               </tr>
@@ -98,7 +109,7 @@ export default function QueryLogTab({
                   <td className="px-4 py-2.5 font-mono text-xs text-slate-300">
                     <div>{q.client_ip}</div>
                     {q.client_mac && (
-                      <div className="text-[11px] text-slate-500">{q.client_mac}</div>
+                      <div className="text-[11px] text-slate-400">{q.client_mac}</div>
                     )}
                   </td>
                   <td className="px-4 py-2.5">
@@ -111,6 +122,7 @@ export default function QueryLogTab({
                     {q.status === 'blocked' ? (
                       <button
                         onClick={() => handleQuickRule(q.domain, 'allow')}
+                        aria-label={`Erlauben: ${q.domain}`}
                         className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" /> Erlauben
@@ -118,6 +130,7 @@ export default function QueryLogTab({
                     ) : (
                       <button
                         onClick={() => handleQuickRule(q.domain, 'block')}
+                        aria-label={`Blockieren: ${q.domain}`}
                         className="inline-flex items-center gap-1 rounded-md bg-rose-500/15 px-2 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
                       >
                         <Ban className="h-3.5 w-3.5" /> Blockieren

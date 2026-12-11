@@ -109,7 +109,7 @@ export default function AdminAuthView({
                 placeholder="Token aus dem Server-Log…"
                 className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2.5 font-mono text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
               />
-              <p className="mt-1.5 text-xs text-slate-500">
+              <p className="mt-1.5 text-xs text-slate-400">
                 Steht beim Start im Log, z. B. <code>journalctl -u dns-blocker</code> oder{' '}
                 <code>docker logs dns-blocker</code>.
               </p>

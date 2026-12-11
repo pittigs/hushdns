@@ -82,7 +82,7 @@ export default function BypassesTab({
         </div>
 
         {pendingRequests.length === 0 ? (
-          <p className="py-4 text-sm text-slate-500">
+          <p className="py-4 text-sm text-slate-400">
             Aktuell liegen keine offenen Ausnahme-Anfragen vor.
           </p>
         ) : (
@@ -120,7 +120,11 @@ export default function BypassesTab({
 
                   <div className="flex flex-wrap items-center gap-2">
                     <div className="flex items-center gap-1.5">
+                      <label htmlFor={`approve-duration-${req.id}`} className="sr-only">
+                        Freigabedauer für Anfrage #{req.id} in Minuten
+                      </label>
                       <input
+                        id={`approve-duration-${req.id}`}
                         type="number"
                         min={1}
                         max={10080}
@@ -137,12 +141,14 @@ export default function BypassesTab({
                     </div>
                     <button
                       onClick={() => handleApproveRequest(req)}
+                      aria-label={`Genehmigen: Anfrage #${req.id} von ${req.client_ip}`}
                       className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
                     >
                       <Check className="h-3.5 w-3.5" /> Genehmigen
                     </button>
                     <button
                       onClick={() => handleRejectRequest(req)}
+                      aria-label={`Ablehnen: Anfrage #${req.id} von ${req.client_ip}`}
                       className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 ring-1 ring-rose-500/30 hover:bg-rose-500/25"
                     >
                       <X className="h-3.5 w-3.5" /> Ablehnen
@@ -185,7 +191,7 @@ export default function BypassesTab({
             <tbody className="divide-y divide-slate-800/70">
               {activeBypasses.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                  <td colSpan={6} className="px-4 py-6 text-center text-slate-400">
                     Keine aktiven Client-Freigaben.
                   </td>
                 </tr>
@@ -221,6 +227,7 @@ export default function BypassesTab({
                     <td className="px-4 py-3 text-right">
                       <button
                         onClick={() => handleRevokeBypass(b.id)}
+                        aria-label={`Sofort widerrufen: Freigabe für ${b.client_ip || b.client_mac || b.id}`}
                         className="inline-flex items-center gap-1 rounded-md bg-rose-500/15 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
                       >
                         <Trash2 className="h-3.5 w-3.5" /> Sofort widerrufen

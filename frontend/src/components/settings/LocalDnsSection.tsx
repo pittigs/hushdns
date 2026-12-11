@@ -118,8 +118,14 @@ export default function LocalDnsSection({
         <form onSubmit={handleAddLocalDns} className="mt-5 space-y-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
             <div className="sm:col-span-4">
-              <label className="mb-1 block text-xs font-medium text-slate-400">Domain</label>
+              <label
+                htmlFor="local-dns-domain"
+                className="mb-1 block text-xs font-medium text-slate-400"
+              >
+                Domain
+              </label>
               <input
+                id="local-dns-domain"
                 type="text"
                 value={localDomain}
                 onChange={(e) => {
@@ -132,8 +138,14 @@ export default function LocalDnsSection({
             </div>
 
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-medium text-slate-400">Typ</label>
+              <label
+                htmlFor="local-dns-type"
+                className="mb-1 block text-xs font-medium text-slate-400"
+              >
+                Typ
+              </label>
               <select
+                id="local-dns-type"
                 value={localType}
                 onChange={(e) => {
                   setLocalType(e.target.value as 'A' | 'AAAA');
@@ -147,8 +159,14 @@ export default function LocalDnsSection({
             </div>
 
             <div className="sm:col-span-3">
-              <label className="mb-1 block text-xs font-medium text-slate-400">IP-Adresse</label>
+              <label
+                htmlFor="local-dns-value"
+                className="mb-1 block text-xs font-medium text-slate-400"
+              >
+                IP-Adresse
+              </label>
               <input
+                id="local-dns-value"
                 type="text"
                 value={localValue}
                 onChange={(e) => {
@@ -161,8 +179,14 @@ export default function LocalDnsSection({
             </div>
 
             <div className="sm:col-span-1">
-              <label className="mb-1 block text-xs font-medium text-slate-400">TTL</label>
+              <label
+                htmlFor="local-dns-ttl"
+                className="mb-1 block text-xs font-medium text-slate-400"
+              >
+                TTL
+              </label>
               <input
+                id="local-dns-ttl"
                 type="number"
                 min={1}
                 value={localTtl}
@@ -221,7 +245,7 @@ export default function LocalDnsSection({
               </tr>
             ) : localRecords.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
                   Noch keine lokalen DNS-Einträge konfiguriert.
                 </td>
               </tr>

@@ -87,14 +87,22 @@ export default function ListsTab({
         onSubmit={handleAddList}
         className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:grid-cols-12"
       >
+        <label htmlFor="new-list-name" className="sr-only">
+          Name der Blockliste
+        </label>
         <input
+          id="new-list-name"
           type="text"
           value={newListName}
           onChange={(e) => setNewListName(e.target.value)}
           placeholder="Name (z. B. HaGeZi Threat Intelligence)"
           className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none sm:col-span-4"
         />
+        <label htmlFor="new-list-url" className="sr-only">
+          URL der Blockliste
+        </label>
         <input
+          id="new-list-url"
           type="url"
           value={newListUrl}
           onChange={(e) => setNewListUrl(e.target.value)}
@@ -111,7 +119,7 @@ export default function ListsTab({
 
       <div className="space-y-3">
         {lists.length === 0 && (
-          <p className="rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-8 text-center text-sm text-slate-500">
+          <p className="rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-8 text-center text-sm text-slate-400">
             Noch keine Blocklisten hinzugefügt.
           </p>
         )}
@@ -140,6 +148,7 @@ export default function ListsTab({
                 type="button"
                 role="switch"
                 aria-checked={list.enabled}
+                aria-label={`Blockliste ${list.name} aktiv`}
                 onClick={() => handleToggleList(list.id, !list.enabled)}
                 className="inline-flex items-center gap-2 text-xs font-medium text-slate-300"
               >
@@ -161,6 +170,7 @@ export default function ListsTab({
                 onClick={() => handleDeleteList(list.id)}
                 className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
                 title="Löschen"
+                aria-label={`Blockliste ${list.name} löschen`}
               >
                 <Trash2 className="h-4 w-4" />
               </button>

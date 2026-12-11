@@ -98,7 +98,7 @@ export default function QueryPieChart({ stats, className = '' }: QueryPieChartPr
     return { slices: computed, sliceSum: sum, totalQueries: total };
   }, [stats]);
 
-  const hoveredSlice = hoveredKey ? slices.find((s) => s.key === hoveredKey) ?? null : null;
+  const hoveredSlice = hoveredKey ? (slices.find((s) => s.key === hoveredKey) ?? null) : null;
   const blockRate = Number.isFinite(stats.block_rate) ? stats.block_rate : 0;
 
   return (
@@ -109,7 +109,7 @@ export default function QueryPieChart({ stats, className = '' }: QueryPieChartPr
         <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
           Query-Verteilung
         </h2>
-        <span className="font-mono text-xs text-slate-500">
+        <span className="font-mono text-xs text-slate-400">
           {totalQueries.toLocaleString('de-DE')} gesamt
         </span>
       </div>
@@ -188,7 +188,7 @@ export default function QueryPieChart({ stats, className = '' }: QueryPieChartPr
                 <span className="font-mono text-2xl font-semibold tracking-tight text-slate-300">
                   0
                 </span>
-                <span className="text-[11px] text-slate-500">Keine Daten</span>
+                <span className="text-[11px] text-slate-400">Keine Daten</span>
               </>
             ) : (
               <>
@@ -218,9 +218,7 @@ export default function QueryPieChart({ stats, className = '' }: QueryPieChartPr
                 onFocus={() => setHoveredKey(slice.key)}
                 onBlur={() => setHoveredKey(null)}
                 className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-xs transition ${
-                  isHovered
-                    ? 'bg-slate-800/80 ring-1 ring-slate-700'
-                    : 'hover:bg-slate-800/40'
+                  isHovered ? 'bg-slate-800/80 ring-1 ring-slate-700' : 'hover:bg-slate-800/40'
                 } ${isDimmed ? 'opacity-50' : 'opacity-100'}`}
               >
                 <span className="flex min-w-0 items-center gap-2">
@@ -231,12 +229,8 @@ export default function QueryPieChart({ stats, className = '' }: QueryPieChartPr
                   <span className="truncate text-slate-200">{slice.label}</span>
                 </span>
                 <span className="flex shrink-0 items-center gap-2 font-mono tabular-nums">
-                  <span className="text-slate-300">
-                    {slice.value.toLocaleString('de-DE')}
-                  </span>
-                  <span className="w-11 text-right text-slate-500">
-                    {slice.pct.toFixed(1)}%
-                  </span>
+                  <span className="text-slate-300">{slice.value.toLocaleString('de-DE')}</span>
+                  <span className="w-11 text-right text-slate-400">{slice.pct.toFixed(1)}%</span>
                 </span>
               </button>
             );

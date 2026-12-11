@@ -12,7 +12,7 @@ import {
 } from '../api';
 import { describeApiError } from '../errors';
 import SettingsTab from './SettingsTab';
-import AdminHeader, { AdminTab } from './admin/AdminHeader';
+import AdminHeader, { ADMIN_TABPANEL_ID, AdminTab } from './admin/AdminHeader';
 import BypassesTab from './admin/BypassesTab';
 import DashboardTab from './admin/DashboardTab';
 import ListsTab from './admin/ListsTab';
@@ -201,7 +201,13 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
       />
 
       {/* Main Content */}
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+      <main
+        id={ADMIN_TABPANEL_ID}
+        role="tabpanel"
+        aria-labelledby={`admin-tab-${tab}`}
+        tabIndex={-1}
+        className="mx-auto max-w-7xl px-4 py-6 focus:outline-none sm:px-6"
+      >
         {tab === 'dashboard' && (
           <TabState
             loaded={Boolean(loaded.stats && stats)}

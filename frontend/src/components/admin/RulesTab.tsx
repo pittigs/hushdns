@@ -43,14 +43,22 @@ export default function RulesTab({ rules, onChanged, showToast, reportError }: R
         className="space-y-2 rounded-2xl border border-slate-800 bg-slate-900/60 p-4"
       >
         <div className="flex flex-wrap items-center gap-3">
+          <label htmlFor="new-rule-domain" className="sr-only">
+            Domain
+          </label>
           <input
+            id="new-rule-domain"
             type="text"
             value={newRuleDomain}
             onChange={(e) => setNewRuleDomain(e.target.value)}
             placeholder="z. B. ads.example.com"
             className="min-w-[220px] flex-1 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
           />
+          <label htmlFor="new-rule-type" className="sr-only">
+            Regeltyp
+          </label>
           <select
+            id="new-rule-type"
             value={newRuleType}
             onChange={(e) => setNewRuleType(e.target.value as 'block' | 'allow')}
             className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-200"
@@ -84,7 +92,7 @@ export default function RulesTab({ rules, onChanged, showToast, reportError }: R
           <tbody className="divide-y divide-slate-800/70">
             {rules.length === 0 ? (
               <tr>
-                <td colSpan={3} className="px-4 py-8 text-center text-slate-500">
+                <td colSpan={3} className="px-4 py-8 text-center text-slate-400">
                   Noch keine eigenen Regeln angelegt.
                 </td>
               </tr>
@@ -108,6 +116,7 @@ export default function RulesTab({ rules, onChanged, showToast, reportError }: R
                       onClick={() => handleDeleteRule(r.domain)}
                       className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
                       title="Entfernen"
+                      aria-label={`Regel für ${r.domain} entfernen`}
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>

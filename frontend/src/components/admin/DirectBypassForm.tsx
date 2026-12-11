@@ -84,28 +84,44 @@ export default function DirectBypassForm({
 
       <form onSubmit={handleCreateDirectBypass} className="mt-4 space-y-4">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <label htmlFor="bypass-ip" className="sr-only">
+            IP-Adresse
+          </label>
           <input
+            id="bypass-ip"
             type="text"
             value={bypassIp}
             onChange={(e) => setBypassIp(e.target.value)}
             placeholder="IP-Adresse (z. B. 192.168.1.42)"
             className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
           />
+          <label htmlFor="bypass-mac" className="sr-only">
+            MAC-Adresse
+          </label>
           <input
+            id="bypass-mac"
             type="text"
             value={bypassMac}
             onChange={(e) => setBypassMac(e.target.value)}
             placeholder="MAC-Adresse (aa:bb:cc:dd:ee:ff)"
             className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
           />
+          <label htmlFor="bypass-device" className="sr-only">
+            Gerätename (optional)
+          </label>
           <input
+            id="bypass-device"
             type="text"
             value={bypassDevice}
             onChange={(e) => setBypassDevice(e.target.value)}
             placeholder="Gerätename (optional)"
             className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
           />
+          <label htmlFor="bypass-reason" className="sr-only">
+            Grund (optional)
+          </label>
           <input
+            id="bypass-reason"
             type="text"
             value={bypassReason}
             onChange={(e) => setBypassReason(e.target.value)}
@@ -124,6 +140,7 @@ export default function DirectBypassForm({
                   setBypassMode('preset');
                   setBypassDuration(m);
                 }}
+                aria-pressed={bypassMode !== 'permanent' && bypassDuration === m}
                 className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                   bypassMode !== 'permanent' && bypassDuration === m
                     ? 'bg-emerald-500 text-slate-950'
@@ -134,7 +151,11 @@ export default function DirectBypassForm({
               </button>
             ))}
             <div className="flex items-center gap-1.5">
+              <label htmlFor="bypass-duration" className="sr-only">
+                Dauer in Minuten
+              </label>
               <input
+                id="bypass-duration"
                 type="number"
                 min={1}
                 max={525600}
@@ -150,6 +171,7 @@ export default function DirectBypassForm({
             <button
               type="button"
               onClick={() => setBypassMode('permanent')}
+              aria-pressed={bypassMode === 'permanent'}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 bypassMode === 'permanent'
                   ? 'bg-sky-500 text-slate-950'

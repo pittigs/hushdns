@@ -11,7 +11,7 @@ function renderPanel() {
 }
 
 async function openTab(user: ReturnType<typeof userEvent.setup>, name: RegExp) {
-  await user.click(screen.getByRole('button', { name }));
+  await user.click(screen.getByRole('tab', { name }));
 }
 
 describe('AdminPanel smoke tests', () => {
@@ -170,4 +170,43 @@ describe('Loading and error states', () => {
     );
     expect(screen.getByText('Admin-Passwort ändern')).toBeInTheDocument();
   });
+});
+
+describe('Accessibility', () => {
+  it('exposes the tabs as a keyboard navigable tablist', async () => {
+    installAdminMocks();
+    const { user } = renderPanel();
+    await screen.findByText('DNS-Anfragen gesamt');
+    const dashboard = screen.getByRole('tab', { name: /Dashboard/ });
+    expect(dashboard).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', dashboard.id);
+    dashboard.focus();
+    await user.keyboard('{ArrowRight}');
+    const bypasses = screen.getByRole('tab', { name: /Freigaben/ });
+    expect(bypasses).toHaveAttribute('aria-selected', 'true');
+    expect(bypasses).toHaveFocus();
+    await user.keyboard('{End}');
+    expect(screen.getByRole('tab', { name: /Einstellungen/ })).toHaveFocus();
+  });
+
+  it.each([/Freigaben/, /Live Query-Log/, /Regeln/, /Blocklisten/, /Einstellungen/])(
+    'every form control and button in %s has an accessible name',
+    async (tabName) => {
+      installAdminMocks();
+      const { user } = renderPanel();
+      await screen.findByText('DNS-Anfragen gesamt');
+      await openTab(user, tabName);
+      await screen.findByRole('tabpanel');
+      // wait for async tab content
+      await vi.waitFor(() =>
+        expect(
+          screen.getByRole('tabpanel').querySelectorAll('input, select').length
+        ).toBeGreaterThan(0)
+      );
+      const panel = screen.getByRole('tabpanel');
+      for (const el of panel.querySelectorAll('input, select, button')) {
+        expect(el).toHaveAccessibleName();
+      }
+    }
+  );
 });
