@@ -1407,20 +1407,105 @@ async fn ws_handler(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
     ensure_admin(&state, &headers).await?;
+    // ensure_admin succeeded, so a token is present.
+    let token = extract_session_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     match ws {
-        Ok(ws) => Ok(ws.on_upgrade(move |socket| handle_ws(socket, state))),
+        Ok(ws) => Ok(ws.on_upgrade(move |socket| handle_ws(socket, state, token))),
         Err(rejection) => Ok(rejection.into_response()),
     }
 }
 
-async fn handle_ws(mut socket: WebSocket, state: AppState) {
-    let mut rx = state.dns_server.subscribe();
-    while let Ok(ev) = rx.recv().await {
-        if let Ok(json) = serde_json::to_string(&ev) {
-            if socket.send(WsMessage::Text(json)).await.is_err() {
-                break;
-            }
+/// How often an open live stream re-checks its admin session, so logout or
+/// a password change (which revokes all sessions) also ends open streams.
+const WS_SESSION_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `true` while `token` is a valid admin session. A database error counts as
+/// invalid: the client reconnects and is re-authenticated at the upgrade.
+async fn session_is_valid(state: &AppState, token: &str) -> bool {
+    let token = token.to_string();
+    match state.db.call(move |db| db.validate_session(&token)).await {
+        Ok(valid) => valid,
+        Err(e) => {
+            warn!("Session re-check for live stream failed: {e:#}");
+            false
         }
+    }
+}
+
+/// Where the live stream writes serialised query events.
+trait EventSink {
+    /// Send one message; `false` if the peer is gone.
+    async fn send_text(&mut self, text: String) -> bool;
+}
+
+impl EventSink for WebSocket {
+    async fn send_text(&mut self, text: String) -> bool {
+        self.send(WsMessage::Text(text)).await.is_ok()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamEnd {
+    /// The session was revoked or expired.
+    SessionInvalid,
+    /// The event channel closed (server shutting down).
+    ChannelClosed,
+    /// Sending failed: the client disconnected.
+    ClientGone,
+}
+
+/// Forward query events to `sink` until the session stops being valid, the
+/// channel closes or the client goes away.
+async fn stream_query_events<S, V, Fut>(
+    sink: &mut S,
+    mut rx: tokio::sync::broadcast::Receiver<dns_blocker_core::server::QueryEvent>,
+    recheck_every: std::time::Duration,
+    mut session_valid: V,
+) -> StreamEnd
+where
+    S: EventSink,
+    V: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut recheck =
+        tokio::time::interval_at(tokio::time::Instant::now() + recheck_every, recheck_every);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = recheck.tick() => {
+                if !session_valid().await {
+                    return StreamEnd::SessionInvalid;
+                }
+            }
+            ev = rx.recv() => match ev {
+                Ok(ev) => {
+                    if let Ok(json) = serde_json::to_string(&ev) {
+                        if !sink.send_text(json).await {
+                            return StreamEnd::ClientGone;
+                        }
+                    }
+                }
+                // Lagging behind the buffer ends the stream, like a close.
+                Err(_) => return StreamEnd::ChannelClosed,
+            },
+        }
+    }
+}
+
+async fn handle_ws(mut socket: WebSocket, state: AppState, token: String) {
+    let rx = state.dns_server.subscribe();
+    let end = stream_query_events(&mut socket, rx, WS_SESSION_RECHECK, || {
+        session_is_valid(&state, &token)
+    })
+    .await;
+    if end == StreamEnd::SessionInvalid {
+        // 1008 = policy violation: the session is no longer authorised.
+        let _ = socket
+            .send(WsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1008,
+                reason: "session expired".into(),
+            })))
+            .await;
     }
 }
 
@@ -2282,6 +2367,48 @@ mod tests {
         );
         let resp = app.oneshot(req).await.unwrap();
         assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[derive(Default)]
+    struct VecSink(Vec<String>);
+
+    impl EventSink for VecSink {
+        async fn send_text(&mut self, text: String) -> bool {
+            self.0.push(text);
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn test_session_is_valid_follows_revocation() {
+        let (state, token) = test_app_state();
+        assert!(session_is_valid(&state, &token).await);
+        state.db.delete_session(&token).unwrap();
+        assert!(!session_is_valid(&state, &token).await);
+    }
+
+    #[tokio::test]
+    async fn test_live_stream_ends_when_session_revoked() {
+        let (state, token) = test_app_state();
+        let (_tx, rx) = tokio::sync::broadcast::channel::<QueryEvent>(8);
+        let recheck = std::time::Duration::from_millis(20);
+        let st = state.clone();
+        let tk = token.clone();
+        let stream = tokio::spawn(async move {
+            let mut sink = VecSink::default();
+            stream_query_events(&mut sink, rx, recheck, || session_is_valid(&st, &tk)).await
+        });
+        // Several re-checks pass while the session is valid
+        tokio::time::sleep(recheck * 5).await;
+        assert!(!stream.is_finished());
+
+        // Logout revokes the session; the next re-check closes the stream
+        state.db.delete_session(&token).unwrap();
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), stream)
+            .await
+            .expect("stream should end after revocation")
+            .unwrap();
+        assert_eq!(end, StreamEnd::SessionInvalid);
     }
 
     fn setup_request(body: &str) -> Request<Body> {
