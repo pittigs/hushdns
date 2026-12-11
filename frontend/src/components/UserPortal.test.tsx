@@ -25,4 +25,12 @@ describe('UserPortal', () => {
       expect(el).toHaveAccessibleName();
     }
   });
+
+  it('shows a German notice when the device status cannot be loaded', async () => {
+    installFetchRoutes({ '/api/public/me': { status: 503, body: '' } });
+    render(<UserPortal onOpenAdmin={vi.fn()} />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Gerätestatus konnte nicht geladen werden');
+    expect(alert).toHaveTextContent('Es wird automatisch erneut versucht');
+  });
 });

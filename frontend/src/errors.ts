@@ -6,6 +6,9 @@ export const UNREACHABLE_MESSAGE = 'Server nicht erreichbar.';
 /** Pull a human readable message out of an error body (`{"error": ...}`, `{"message": ...}` or plain text). */
 export function extractErrorMessage(err: unknown, fallback: string): string {
   if (!(err instanceof Error) || !err.message) return fallback;
+  // An empty response body leaves only the generic "HTTP <status>" text, which
+  // is not a user-facing message: use the caller's German fallback instead.
+  if (/^HTTP \d{3}$/.test(err.message)) return fallback;
   try {
     const parsed: unknown = JSON.parse(err.message);
     if (

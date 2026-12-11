@@ -9,6 +9,10 @@ describe('extractErrorMessage', () => {
     expect(extractErrorMessage(new HttpError(400, 'plain'), 'x')).toBe('plain');
     expect(extractErrorMessage('nope', 'fallback')).toBe('fallback');
   });
+
+  it('treats an empty body ("HTTP <status>") as no message', () => {
+    expect(extractErrorMessage(new HttpError(400, 'HTTP 400'), 'Zu kurz.')).toBe('Zu kurz.');
+  });
 });
 
 describe('describeApiError', () => {

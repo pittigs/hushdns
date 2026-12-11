@@ -13,6 +13,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { api, PublicMeResponse } from '../api';
+import { describeApiError } from '../errors';
 
 interface UserPortalProps {
   onOpenAdmin: () => void;
@@ -42,14 +43,17 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const loadMe = useCallback(async () => {
     try {
       const data = await api.getPublicMe();
       setMe(data);
-    } catch {
-      // ignore transient network errors
+      setLoadError(null);
+    } catch (err) {
+      // Keep showing the last known status, but say that it may be outdated.
+      setLoadError(describeApiError(err, 'Gerätestatus konnte nicht geladen werden.'));
     }
   }, []);
 
@@ -136,6 +140,16 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
       </header>
 
       <main className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-6">
+        {loadError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"
+          >
+            {loadError}
+            {me ? ' Angezeigt wird der zuletzt bekannte Stand.' : ''} Es wird automatisch erneut versucht.
+          </div>
+        )}
+
         {/* Device Status Hero Card */}
         <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
           <div className="flex flex-wrap items-start justify-between gap-4">
