@@ -116,14 +116,14 @@ async fn forward_and_cache(
 
     // Extract minimum TTL from answer records for caching
     if let Ok(parsed_resp) = Message::from_vec(&resp_bytes) {
-        if parsed_resp.response_code() == ResponseCode::NXDomain {
+        if parsed_resp.metadata.response_code == ResponseCode::NXDomain {
             // The name is gone: don't keep serving a stale answer for it.
             cache.remove(&key).await;
-        } else if parsed_resp.response_code() == ResponseCode::NoError {
+        } else if parsed_resp.metadata.response_code == ResponseCode::NoError {
             let min_ttl = parsed_resp
-                .answers()
+                .answers
                 .iter()
-                .map(|r| r.ttl())
+                .map(|r| r.ttl)
                 .min()
                 .unwrap_or(60);
             cache.insert(key, resp_bytes.clone(), min_ttl).await;
@@ -361,7 +361,7 @@ impl DnsServer {
             }
         };
 
-        let query = match request.queries().first() {
+        let query = match request.queries.first() {
             Some(q) => q,
             None => return None,
         };
@@ -429,7 +429,11 @@ impl DnsServer {
 
         // 2. Check In-Memory TTL Cache
         let cache_key = format!("{}:{}", domain.to_ascii_lowercase(), qtype_str);
-        let cached = match self.cache.lookup_with_stale(&cache_key, request.id()).await {
+        let cached = match self
+            .cache
+            .lookup_with_stale(&cache_key, request.metadata.id)
+            .await
+        {
             CacheLookup::Fresh(hit) => {
                 if self.should_prefetch(&hit) && self.spawn_refresh(&cache_key, packet) {
                     bump(&self.metrics.prefetches);
@@ -534,15 +538,18 @@ impl DnsServer {
                     latency_ms,
                 });
 
-                let mut servfail = Message::new();
-                servfail
-                    .set_id(request.id())
-                    .set_message_type(MessageType::Response)
-                    .set_op_code(request.op_code())
-                    .set_recursion_desired(request.recursion_desired())
-                    .set_recursion_available(true)
-                    .set_response_code(ResponseCode::ServFail);
-                for q in request.queries() {
+                let mut servfail = Message::new(
+                    request.metadata.id,
+                    MessageType::Response,
+                    request.metadata.op_code,
+                );
+
+                servfail.metadata.recursion_desired = request.metadata.recursion_desired;
+
+                servfail.metadata.recursion_available = true;
+
+                servfail.metadata.response_code = ResponseCode::ServFail;
+                for q in &request.queries {
                     servfail.add_query(q.clone());
                 }
                 servfail.to_vec().ok()
@@ -556,21 +563,21 @@ fn build_blocked_response(
     qname: hickory_proto::rr::Name,
     qtype: RecordType,
 ) -> Message {
-    let mut response = Message::new();
-    response
-        .set_id(request.id())
-        .set_message_type(MessageType::Response)
-        .set_op_code(request.op_code())
-        .set_recursion_desired(request.recursion_desired())
-        .set_recursion_available(true);
+    let mut response = Message::new(
+        request.metadata.id,
+        MessageType::Response,
+        request.metadata.op_code,
+    );
+    response.metadata.recursion_desired = request.metadata.recursion_desired;
+    response.metadata.recursion_available = true;
 
-    for q in request.queries() {
+    for q in &request.queries {
         response.add_query(q.clone());
     }
 
     match qtype {
         RecordType::A => {
-            response.set_response_code(ResponseCode::NoError);
+            response.metadata.response_code = ResponseCode::NoError;
             response.add_answer(Record::from_rdata(
                 qname,
                 60,
@@ -578,7 +585,7 @@ fn build_blocked_response(
             ));
         }
         RecordType::AAAA => {
-            response.set_response_code(ResponseCode::NoError);
+            response.metadata.response_code = ResponseCode::NoError;
             response.add_answer(Record::from_rdata(
                 qname,
                 60,
@@ -586,7 +593,7 @@ fn build_blocked_response(
             ));
         }
         _ => {
-            response.set_response_code(ResponseCode::NXDomain);
+            response.metadata.response_code = ResponseCode::NXDomain;
         }
     }
 
@@ -599,16 +606,16 @@ fn build_local_response(
     ip: IpAddr,
     ttl: u32,
 ) -> Message {
-    let mut response = Message::new();
-    response
-        .set_id(request.id())
-        .set_message_type(MessageType::Response)
-        .set_op_code(request.op_code())
-        .set_recursion_desired(request.recursion_desired())
-        .set_recursion_available(true)
-        .set_response_code(ResponseCode::NoError);
+    let mut response = Message::new(
+        request.metadata.id,
+        MessageType::Response,
+        request.metadata.op_code,
+    );
+    response.metadata.recursion_desired = request.metadata.recursion_desired;
+    response.metadata.recursion_available = true;
+    response.metadata.response_code = ResponseCode::NoError;
 
-    for q in request.queries() {
+    for q in &request.queries {
         response.add_query(q.clone());
     }
 
@@ -644,12 +651,9 @@ mod tests {
     use hickory_proto::rr::Name;
 
     fn build_query_packet(domain: &str, qtype: RecordType, id: u16) -> Vec<u8> {
-        let mut msg = Message::new();
-        msg.set_id(id)
-            .set_message_type(MessageType::Query)
-            .set_op_code(OpCode::Query)
-            .set_recursion_desired(true)
-            .add_query(Query::query(Name::from_ascii(domain).unwrap(), qtype));
+        let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
+        msg.metadata.recursion_desired = true;
+        msg.add_query(Query::query(Name::from_ascii(domain).unwrap(), qtype));
         msg.to_vec().unwrap()
     }
 
@@ -677,14 +681,11 @@ mod tests {
 
         let resp_bytes = server.handle_packet(&pkt, peer).await.unwrap();
         let resp = Message::from_vec(&resp_bytes).unwrap();
-        assert_eq!(resp.id(), 0x1234);
-        assert_eq!(resp.response_code(), ResponseCode::NoError);
-        assert_eq!(resp.answers().len(), 1);
-        assert_eq!(resp.answers()[0].ttl(), 420);
-        assert_eq!(
-            resp.answers()[0].data().unwrap().to_string(),
-            "192.168.10.20"
-        );
+        assert_eq!(resp.metadata.id, 0x1234);
+        assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(resp.answers.len(), 1);
+        assert_eq!(resp.answers[0].ttl, 420);
+        assert_eq!(resp.answers[0].data.to_string(), "192.168.10.20");
 
         let ev = rx.try_recv().unwrap();
         assert_eq!(ev.status, QueryStatus::Local);
