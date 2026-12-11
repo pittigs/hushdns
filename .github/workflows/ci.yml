@@ -9,6 +9,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   frontend:
     name: Frontend (typecheck + build)
@@ -25,6 +28,12 @@ jobs:
       - name: Install dependencies
         working-directory: frontend
         run: npm ci
+
+      - name: Audit production dependencies
+        working-directory: frontend
+        # Only packages that end up in the shipped bundle; dev tooling (vite,
+        # esbuild) never runs in production. Fails on high/critical findings.
+        run: npm audit --omit=dev --audit-level=high
 
       - name: Typecheck and build
         working-directory: frontend
@@ -65,3 +74,20 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked
+
+  audit:
+    name: Dependency audit (cargo audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # Blocking: exits non-zero on any RustSec vulnerability in Cargo.lock.
+      # Non-blocking: "unmaintained" / "yanked" warnings are printed but do
+      # not fail the job (cargo audit only fails on them with --deny).
+      - name: cargo audit
+        run: cargo audit

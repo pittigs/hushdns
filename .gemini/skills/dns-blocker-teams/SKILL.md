@@ -9,37 +9,9 @@ This skill defines the 4 specialized development teams, responsibilities, archit
 
 ---
 
-## 🏗 Overall Architecture
+## 🏗 Architecture & Project Structure
 
-```mermaid
-flowchart TD
-    Client[LAN Clients: PC, Phone, IoT] -->|DNS UDP/TCP :53 / :5335| CoreDNS[Team Backend: Core DNS & Filter Engine]
-
-    subgraph Rust Unified Binary - dns-blocker
-        CoreDNS -->|0. Local DNS A/AAAA| LocalDNS[LocalDnsStore]
-        CoreDNS -->|1. IP + MAC Lookup| ARP[ArpTable 15s Refresh]
-        CoreDNS -->|2. Bypass Check| Bypass[BypassManager IP+MAC]
-        CoreDNS -->|3. Check Blocklist/Allowlist| Filter[FilterEngine]
-        CoreDNS -->|4. Cache Check| Cache[Moka In-Memory TTL Cache]
-        CoreDNS -->|5. Forward Misses| Upstream[UpstreamResolver: DNS.SB DoH / DoQ / UDP]
-        CoreDNS -->|6. Broadcast Event| LogChannel[Async Channel / Buffer]
-
-        LogChannel -->|WAL Batch Insert| Storage[Team Storage & API: SQLite DB]
-        WebAPI[Axum Web API & WS] -->|Auth, Stats, Logs, Config| Storage
-        WebAPI -->|Hot-Reload| Filter
-        WebAPI -->|Hot-Reload| LocalDNS
-        WebAPI -->|Hot-Reload| Bypass
-        WebAPI -->|Hot-Reload| Upstream
-        Maint[12h Sync & 24h Prune Task] --> Storage
-    end
-
-    subgraph Embedded Web UI via rust-embed
-        Portal[User Portal /] -->|REST| WebAPI
-        Admin[Admin Panel /admin] -->|REST + /api/ws| WebAPI
-    end
-
-    Browser[LAN Users & Admin] -->|HTTP :8080| Portal
-```
+The architecture diagram, request pipeline and workspace layout live in **one place only**: [`README.md`](../../../README.md) (sections *Architektur* and *Workspace-Struktur*). Read them there instead of duplicating them here, so this skill cannot drift from the code.
 
 ---
 
@@ -103,77 +75,15 @@ flowchart TD
 ---
 
 ### 4. 🚀 Team DevOps & Cross-Platform (Multi-Arch Docker, CI/CD, Systemd & Docs)
-* **Owned Files:** `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.github/workflows/release.yml`, `deploy/dns-blocker.service`, `README.md`, `CROSS_PLATFORM.md`
-* **Focus:** Reproducible multi-architecture builds, zero-dependency container images, automated release pipelines, hardened Linux service deployment, and accurate operational documentation.
-* **Key Deliverables:**
-  - **Multi-Stage, Multi-Arch `Dockerfile`:**
-    - Stage 1 (`frontend-builder`, `--platform=$BUILDPLATFORM node:20-alpine`): builds `frontend/dist`.
-    - Stage 2 (`backend-builder`, `alpine:3.24` with `rust`, `cargo`, `build-base`, `musl-dev`): builds native `--release --locked --bin dns-blocker` per target platform (`linux/amd64`, `linux/arm64`, `linux/arm/v7`) with `frontend/dist` embedded via `rust-embed`.
-    - Stage 3 (`runtime`, `alpine:3.20` with `ca-certificates`, `tzdata`, `libgcc`): exposes `53/udp`, `53/tcp`, `8080/tcp`, persists SQLite in `/data/dns_blocker.db` (`VOLUME ["/data"]`).
-  - **`docker-compose.yml`:** Pre-configured service with `./data:/data`, matching CLI/ENV vars (`DNS_PORT`, `WEB_PORT`, `DNS_DB_PATH`, `DNS_UPSTREAMS`, optional `DNS_ADMIN_PASSWORD`), and guidance for `network_mode: host` (Linux/Raspberry Pi for real client IP + MAC ARP visibility) vs. `ports:` (macOS/Windows Docker Desktop).
-  - **GitHub Actions Release Matrix (`.github/workflows/release.yml`):**
-    - Triggered on `v*` tags and `workflow_dispatch`.
-    - Shared `build-frontend` job -> 6-target `build-binaries` matrix (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`) with `taiki-e/setup-cross-toolchain-action` for Linux musl targets + SHA256 checksums -> Multi-arch GHCR Docker push -> GitHub Release publication.
-  - **Hardened `systemd` Unit (`deploy/dns-blocker.service`):** Runs as non-root `dnsblocker` user with `CAP_NET_BIND_SERVICE`, `StateDirectory=dns-blocker`, `ProtectSystem=strict`, `ReadWritePaths=/var/lib/dns-blocker`, `NoNewPrivileges=true`, keeping `/proc/net/arp` readable for MAC detection.
-  - **Documentation (`README.md`):** Comprehensive German documentation covering architecture, features, quickstart (binary, Docker Compose, systemd), CLI/ENV reference, and cross-platform build matrix.
-
----
-
-## 📋 Workspace Project Structure
-
-```text
-dns_blocker/
-├── Cargo.toml                         # Cargo workspace definition
-├── Cargo.lock                         # Locked dependency graph (v4)
-├── Dockerfile                         # Multi-stage, multi-arch Alpine image
-├── .dockerignore
-├── docker-compose.yml                 # Local & Raspberry Pi container setup
-├── README.md                          # Comprehensive German user & ops guide
-├── CROSS_PLATFORM.md                  # Cross-compilation notes
-├── .github/
-│   └── workflows/
-│       └── release.yml                # 6-target binary matrix + GHCR multi-arch Docker
-├── deploy/
-│   └── dns-blocker.service            # Hardened systemd unit (non-root + CAP_NET_BIND_SERVICE)
-├── crates/
-│   ├── core/                          # Team Backend: DNS engine, filters, cache, DoH/DoQ, ARP, bypass, local DNS
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── server.rs              # UDP/TCP loop & packet pipeline
-│   │       ├── filter.rs              # Whitelist/Blacklist & list parser
-│   │       ├── cache.rs               # Moka TTL cache
-│   │       ├── upstream.rs            # DNS.SB DoH, DoQ (quinn), UDP forwarder
-│   │       ├── local_dns.rs           # Local A/AAAA overrides
-│   │       ├── arp.rs                 # Cross-platform ARP -> MAC cache
-│   │       └── bypass.rs              # Temporary & permanent IP+MAC bypasses
-│   ├── api/                           # Team Storage & API: Axum web/WS server & SQLite WAL
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── auth.rs                # PBKDF2-HMAC-SHA256 & session tokens
-│   │       ├── db.rs                  # SQLite WAL, HaGeZi seed, batch logger, maintenance
-│   │       └── routes.rs              # Public portal, protected admin REST/WS & rust-embed
-│   └── app/                           # Main binary entrypoint (dns-blocker)
-│       ├── Cargo.toml
-│       └── src/main.rs                # Clap CLI/ENV parsing & 12h/24h maintenance tasks
-├── frontend/                          # Team Frontend: Embedded React + Tailwind SPA
-│   ├── package.json
-│   ├── vite.config.ts
-│   └── src/
-│       ├── App.tsx
-│       ├── api.ts
-│       └── components/
-│           ├── UserPortal.tsx         # Public / portal (IP+MAC status & bypass requests)
-│           ├── AdminAuthView.tsx      # First-run setup & login
-│           ├── AdminPanel.tsx         # Protected /admin dashboard & management tabs
-│           ├── QueryPieChart.tsx      # Interactive SVG donut chart
-│           └── SettingsTab.tsx        # Upstreams + Live-Tester & Local DNS CRUD
-└── .gemini/
-    └── skills/
-        └── dns-blocker-teams/
-            └── SKILL.md
-```
+* **Owned Files:** `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.github/` (`workflows/ci.yml`, `workflows/release.yml`, `dependabot.yml`), `deploy/dns-blocker.service`, `README.md`, `CROSS_PLATFORM.md`
+* **Focus:** Reproducible multi-architecture builds, minimal non-root container images, automated release pipelines, dependency auditing, hardened Linux service deployment, and accurate operational documentation.
+* **Key Deliverables** (details are documented in the files themselves; keep this list short):
+  - **Multi-stage, multi-arch `Dockerfile`:** frontend build on `$BUILDPLATFORM`, Rust build and runtime on the **same pinned Alpine release** (tag + digest), runtime as unprivileged UID/GID `10053` with `cap_net_bind_service` file capability for port 53, `HEALTHCHECK` on `GET /api/health`.
+  - **`docker-compose.yml`:** `cap_drop: ALL` + `NET_BIND_SERVICE`, `network_mode: host` (Linux/Pi, real client IP + MAC) vs. `ports:` (Docker Desktop).
+  - **CI (`ci.yml`):** frontend build + production `npm audit`, Rust fmt/clippy/test, blocking `cargo audit`.
+  - **Release (`release.yml`):** 6-target binary matrix with per-archive `.sha256` + `SHA256SUMS.txt`, multi-arch GHCR image, pre-release handling for `v*-rc*` tags.
+  - **Hardened `systemd` unit:** non-root `dnsblocker`, only `CAP_NET_BIND_SERVICE`, `ProtectSystem=strict`, syscall filter; `/proc/net/arp` must stay readable for MAC detection.
+  - **Documentation (`README.md`, German):** architecture, quickstart, operations (setup token, password reset, reverse proxy, health check), CLI/ENV reference, build matrix.
 
 ---
 

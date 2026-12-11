@@ -14,8 +14,9 @@ Die gesamte Anwendung (DNS-Engine, REST/WebSocket-API und Frontend-SPA via `rust
    - [Option A: Fertiges Binary / Source-Build](#option-a-fertiges-binary--source-build)
    - [Option B: Docker & Docker Compose](#option-b-docker--docker-compose)
    - [Option C: Raspberry Pi / Linux mit systemd](#option-c-raspberry-pi--linux-mit-systemd)
-4. [CLI- & ENV-Referenz](#cli---env-referenz)
-5. [Cross-Platform-Build-Matrix](#cross-platform-build-matrix)
+4. [Betrieb & Wartung](#betrieb--wartung)
+5. [CLI- & ENV-Referenz](#cli---env-referenz)
+6. [Cross-Platform-Build-Matrix](#cross-platform-build-matrix)
 
 ---
 
@@ -96,12 +97,19 @@ Danach sind erreichbar:
 - **Nutzer-Portal:** `http://localhost:8080/`
 - **Admin-Panel:** `http://localhost:8080/admin`
 
-> **Erststart:** Solange kein Admin-Passwort existiert, schreibt `dns-blocker` beim Start einen einmaligen **Einrichtungs-Token** ins Log (`journalctl -u dns-blocker`, `docker logs dns-blocker` oder die Konsole). Nur mit diesem Token lässt sich unter `/admin` das erste Passwort festlegen. So kann niemand sonst im LAN das Admin-Konto einer frischen Installation übernehmen. Wer `DNS_ADMIN_PASSWORD` setzt, braucht keinen Token.
 - **DNS-Test:** `dig @127.0.0.1 -p 5335 example.com`
+
+> **Erststart:** Solange kein Admin-Passwort existiert, schreibt `dns-blocker` beim Start einen einmaligen **Einrichtungs-Token** ins Log (`journalctl -u dns-blocker`, `docker logs dns-blocker` oder die Konsole). Nur mit diesem Token lässt sich unter `/admin` das erste Passwort festlegen. So kann niemand sonst im LAN das Admin-Konto einer frischen Installation übernehmen. Wer `DNS_ADMIN_PASSWORD` setzt, braucht keinen Token. Details: [Betrieb & Wartung](#betrieb--wartung).
 
 ---
 
 ### Option B: Docker & Docker Compose
+
+Der Container läuft **nicht als root**, sondern als Benutzer `dnsblocker` (UID/GID `10053`). Port `53` funktioniert trotzdem (im Bridge-Netz erlaubt Docker niedrige Ports im Container-Namespace, im Host-Netz trägt das Binary die File-Capability `cap_net_bind_service`). Auf Linux-Hosts muss das Datenverzeichnis daher vor dem ersten Start diesem Benutzer gehören:
+
+```bash
+mkdir -p data && sudo chown 10053:10053 data
+```
 
 Image lokal bauen und starten:
 
@@ -116,6 +124,7 @@ docker run -d \
   --name dns-blocker \
   --restart unless-stopped \
   --network host \
+  --cap-drop ALL --cap-add NET_BIND_SERVICE \
   -v $(pwd)/data:/data \
   -e DNS_UPSTREAMS="https://doh.dns.sb/dns-query,udp://185.222.222.222:53" \
   ghcr.io/<owner>/dns_blocker:latest
@@ -125,6 +134,9 @@ docker run -d \
 > - **Linux / Raspberry Pi (Produktiv empfohlen):** Kommentiere `ports:` in [`docker-compose.yml`](docker-compose.yml) aus und aktiviere `network_mode: host`. Nur im Host-Netzwerk sieht der Container die echten LAN-Client-IPs sowie die MAC-Adressen aus `/proc/net/arp` (nötig für gerätebezogene IP+MAC-Ausnahmen).
 > - **Hinweis für Ubuntu/Debian-Hosts:** Falls Port `53` bereits von `systemd-resolved` belegt ist, deaktiviere den Stub-Listener (`DNSStubListener=no` in `/etc/systemd/resolved.conf`) oder binde `dns-blocker` per `DNS_LISTEN_ADDR` an die spezifische LAN-IP.
 > - **macOS / Windows Docker Desktop:** Hier ist in [`docker-compose.yml`](docker-compose.yml) standardmäßig das `ports:`-Mapping (`53/udp`, `53/tcp`, `8080/tcp`) aktiv, da Docker Desktop das physische LAN-Interface nicht direkt per Host-Netzwerk durchreicht.
+> - **Capabilities:** `NET_BIND_SERVICE` muss erlaubt bleiben (bei `--cap-drop ALL` per `--cap-add NET_BIND_SERVICE` wieder hinzufügen), sonst startet das Binary nicht. Im Host-Netzwerk **kein** `--security-opt no-new-privileges` setzen: Damit ignoriert der Kernel die File-Capability und Port `53` lässt sich nicht binden.
+
+Das Image enthält einen Docker-`HEALTHCHECK` (`GET /api/health` über BusyBox-`wget`); der Status erscheint in `docker ps` bzw. `docker inspect --format '{{.State.Health.Status}}' dns-blocker`.
 
 ---
 
@@ -158,6 +170,74 @@ sudo journalctl -u dns-blocker -f
 
 Die Datenbank wird automatisch unter `/var/lib/dns-blocker/dns_blocker.db` abgelegt (`StateDirectory=dns-blocker`).
 
+Die Unit ist per Sandboxing gehärtet (u. a. `ProtectSystem=strict`, `NoNewPrivileges`, nur `CAP_NET_BIND_SERVICE`, `SystemCallFilter=@system-service`). `/proc/net/arp` bleibt für die MAC-Erkennung lesbar. Die Härtung lässt sich mit `systemd-analyze security dns-blocker` prüfen.
+
+---
+
+## Betrieb & Wartung
+
+### Erststart & Einrichtungs-Token
+
+Solange noch kein Admin-Passwort gesetzt ist, schreibt `dns-blocker` bei **jedem** Start einen neuen, einmaligen Einrichtungs-Token ins Log:
+
+```bash
+docker logs dns-blocker 2>&1 | grep -A1 "setup token"   # Docker
+sudo journalctl -u dns-blocker | grep -A1 "setup token" # systemd
+```
+
+Unter `/admin` wird dieser Token zusammen mit dem neuen Passwort eingegeben. Nach erfolgreicher Einrichtung ist der Token verbraucht und wird nicht mehr erzeugt. Alternativ kann das initiale Passwort per `DNS_ADMIN_PASSWORD` gesetzt werden (dann ist kein Token nötig).
+
+### Admin-Passwort zurücksetzen
+
+Das Passwort wird nur überschrieben, wenn **beide** Variablen gesetzt sind; dabei werden alle Admin-Sitzungen abgemeldet:
+
+```bash
+# Docker Compose: in docker-compose.yml unter environment ergänzen
+#   - DNS_ADMIN_PASSWORD=neues-sicheres-passwort
+#   - DNS_RESET_ADMIN_PASSWORD=true
+docker compose up -d
+
+# systemd: in /etc/default/dns-blocker ergänzen
+#   DNS_ADMIN_PASSWORD=neues-sicheres-passwort
+#   DNS_RESET_ADMIN_PASSWORD=true
+sudo systemctl restart dns-blocker
+```
+
+Danach **beide Zeilen wieder entfernen** und den Dienst erneut starten, sonst wird das Passwort bei jedem Neustart zurückgesetzt.
+
+### Betrieb hinter einem Reverse Proxy
+
+Standardmäßig wertet `dns-blocker` **keine** Header wie `X-Forwarded-For` oder `X-Real-IP` aus, da jeder Client sie fälschen könnte (relevant für Login-Sperren und IP+MAC-Zuordnung). Läuft ein Reverse Proxy (nginx, Caddy, Traefik) **auf demselben Host**, `--trust-proxy-headers` bzw. `DNS_TRUST_PROXY_HEADERS=true` setzen: Dann werden diese Header ausschließlich von Verbindungen mit Loopback-Absender (`127.0.0.1` / `::1`) übernommen. Der Proxy muss den Header selbst setzen und eingehende Werte überschreiben, z. B. bei nginx:
+
+```nginx
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Real-IP       $remote_addr;
+```
+
+Ohne lokalen Proxy diese Option **nicht** aktivieren. Läuft der Proxy in einem eigenen Container, ist der Absender nicht Loopback und die Header werden ignoriert.
+
+### Health-Check
+
+`GET /api/health` ist öffentlich (ohne Anmeldung) und eignet sich für Container- und Monitoring-Checks:
+
+```bash
+curl -fsS http://127.0.0.1:8080/api/health
+```
+
+Das Docker-Image nutzt den Endpunkt für seinen `HEALTHCHECK`. Unter systemd kann er z. B. von einem externen Monitoring oder einem Timer abgefragt werden.
+
+### Update vom älteren Root-Container
+
+Images vor Roadmap-Punkt 3i liefen als root, daher gehört ein bestehendes Datenverzeichnis noch root. Einmalig vor dem Start des neuen Images anpassen:
+
+```bash
+docker compose down
+sudo chown -R 10053:10053 ./data
+docker compose up -d
+```
+
+Bei einem benannten Volume: `docker run --rm -v <volume>:/data alpine chown -R 10053:10053 /data`.
+
 ---
 
 ## CLI- & ENV-Referenz
@@ -173,14 +253,17 @@ Alle Optionen stammen direkt aus [`crates/app/src/main.rs`](crates/app/src/main.
 | `-u, --upstream <URL,...>` | `DNS_UPSTREAMS` | `https://doh.dns.sb/dns-query,udp://185.222.222.222:53` | `https://doh.dns.sb/dns-query,udp://185.222.222.222:53` | Kommagetrennte Upstream-Server (`https://` DoH, `quic://`/`doq://` DoQ, `udp://`). Bei bereits bestehender DB wird die im Admin-Panel gespeicherte Konfiguration (`upstreams_json`) bevorzugt. |
 | `--admin-password <PW>` | `DNS_ADMIN_PASSWORD` | *nicht gesetzt* | *optional* | Initiales Admin-Passwort (PBKDF2-HMAC-SHA256). Wird **nur beim ersten Start** übernommen, solange noch kein Passwort existiert; bei späteren Starts wird es ignoriert. **Bevorzugt die ENV-Variable verwenden:** CLI-Argumente sind für alle Nutzer des Systems in der Prozessliste sichtbar. Fehlgeschlagene Logins und Einrichtungsversuche werden pro Client-IP nach 5 Versuchen für 15 Minuten gesperrt (HTTP 429). |
 | `--reset-admin-password` | `DNS_RESET_ADMIN_PASSWORD` | `false` | `false` | Passwort-Wiederherstellung: überschreibt ein bestehendes Admin-Passwort mit `DNS_ADMIN_PASSWORD` und meldet alle Admin-Sitzungen ab. Nach dem Neustart wieder entfernen. |
+| `--trust-proxy-headers` | `DNS_TRUST_PROXY_HEADERS` | `false` | `false` | Übernimmt `X-Forwarded-For` / `X-Real-IP` als Client-IP, **nur** wenn die Verbindung von Loopback kommt (lokaler Reverse Proxy). Ohne lokalen Proxy deaktiviert lassen, siehe [Reverse Proxy](#betrieb-hinter-einem-reverse-proxy). |
 | `--skip-initial-sync` | `DNS_SKIP_INITIAL_SYNC` | `false` | `false` | Überspringt den initialen sowie periodischen Blocklisten-Download (für Offline-Tests) |
 | – | `RUST_LOG` | `dns_blocker=info,dns_blocker_core=info,dns_blocker_api=info` | – | Log-Level-Filter via `tracing-subscriber` |
+
+Im Docker-Image sind `DNS_PORT=53`, `WEB_PORT=8080` und `DNS_DB_PATH=/data/dns_blocker.db` als Umgebungsvariablen vorbelegt und lassen sich per `-e` bzw. `environment:` überschreiben.
 
 ---
 
 ## Cross-Platform-Build-Matrix
 
-Über den GitHub-Actions-Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) werden bei jedem Tag `v*` (oder manuell via `workflow_dispatch`) Single-Binary-Archive inklusive `.sha256`-Prüfsummen sowie Multi-Arch-Docker-Images gebaut:
+Über den GitHub-Actions-Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) werden bei jedem Tag `v*` (oder manuell via `workflow_dispatch`) Single-Binary-Archive inklusive `.sha256`-Prüfsummen sowie Multi-Arch-Docker-Images gebaut. Zusätzlich enthält jedes Release eine gesammelte `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt --ignore-missing`). Tags mit Bindestrich (z. B. `v0.1.0-rc1`) werden als Pre-Release veröffentlicht und verschieben das Docker-Tag `latest` nicht:
 
 ### Release-Binaries (6 Targets)
 
