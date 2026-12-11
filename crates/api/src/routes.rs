@@ -1064,19 +1064,17 @@ async fn admin_approve_bypass_request(
     let bypass = state
         .db
         .call(move |db| {
-            let bypass = db.create_bypass(
-                Some(&r.client_ip),
-                r.client_mac.as_deref(),
-                r.device_name.as_deref(),
-                r.reason.as_deref(),
-                "request",
-                expires_at,
-            )?;
-            db.decide_bypass_request(id, "approved", admin_note.as_deref())?;
+            // Only a pending request can be approved (atomically), so a
+            // double click or a stale admin view cannot create a second bypass.
+            let Some(bypass) = db.approve_bypass_request(&r, admin_note.as_deref(), expires_at)?
+            else {
+                return Ok(None);
+            };
             sync_bypasses(db, &bypass_mgr)?;
-            Ok(bypass)
+            Ok(Some(bypass))
         })
-        .await?;
+        .await?
+        .ok_or(StatusCode::CONFLICT)?;
     info!(
         "Approved bypass request #{} -> bypass #{} for IP {} (MAC: {:?}) for {} min",
         id, bypass.id, req.client_ip, req.client_mac, minutes
@@ -1098,10 +1096,14 @@ async fn admin_reject_bypass_request(
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let admin_note = non_empty(payload.admin_note);
-    state
+    let rejected = state
         .db
-        .call(move |db| db.decide_bypass_request(id, "rejected", admin_note.as_deref()))
+        .call(move |db| db.reject_bypass_request(id, admin_note.as_deref()))
         .await?;
+    if !rejected {
+        // Already approved or rejected.
+        return Err(StatusCode::CONFLICT.into());
+    }
 
     Ok(Json(ActionResult {
         ok: true,
@@ -2188,6 +2190,86 @@ mod tests {
         assert_eq!(throttled, 50 - crate::auth::LOGIN_MAX_FAILURES);
     }
 
+    fn decide_request(token: &str, id: i64, action: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/admin/bypass-requests/{id}/{action}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::from("{}"))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_bypass_request_can_be_decided_only_once() {
+        let (state, token) = test_app_state();
+        let app = build_router(state.clone());
+        let new_request = |db: &Database| {
+            db.create_bypass_request("192.168.1.30", None, false, None, None, 30)
+                .unwrap()
+                .id
+        };
+
+        // Approving twice: the second click is a conflict, one bypass only
+        let id = new_request(&state.db);
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "approve"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "approve"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(state.db.list_active_bypasses().unwrap().len(), 1);
+        // ...and an approved request cannot be rejected afterwards
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "reject"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // A rejected request can neither be approved nor rejected again
+        let id = new_request(&state.db);
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "reject"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "approve"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "reject"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(state.db.list_active_bypasses().unwrap().len(), 1);
+        assert_eq!(
+            state.db.get_bypass_request(id).unwrap().unwrap().status,
+            "rejected"
+        );
+
+        // Unknown request -> 404
+        let resp = app
+            .oneshot(decide_request(&token, 9999, "approve"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn test_bypass_request_rate_limit_per_ip() {
         let (state, _token) = test_app_state();
@@ -2203,10 +2285,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK, "request {i}");
             // Decide it so the separate 3-pending cap never triggers
             let id = json_body(resp).await["id"].as_i64().unwrap();
-            state
-                .db
-                .decide_bypass_request(id, "rejected", None)
-                .unwrap();
+            state.db.reject_bypass_request(id, None).unwrap();
         }
 
         let resp = app

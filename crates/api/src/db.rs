@@ -145,6 +145,44 @@ fn open_reader(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Insert an active bypass on `conn` (the writer or a transaction on it).
+fn insert_bypass(
+    conn: &Connection,
+    client_ip: Option<&str>,
+    client_mac: Option<&str>,
+    device_name: Option<&str>,
+    reason: Option<&str>,
+    created_by: &str,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<ClientBypass> {
+    let now = Utc::now();
+    let exp_str = expires_at.map(|dt| dt.to_rfc3339());
+    conn.execute(
+        "INSERT INTO client_bypasses (client_ip, client_mac, device_name, reason, created_by, created_at, expires_at, revoked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+        params![
+            client_ip,
+            client_mac,
+            device_name,
+            reason,
+            created_by,
+            now.to_rfc3339(),
+            exp_str,
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    Ok(ClientBypass {
+        id,
+        client_ip: client_ip.map(str::to_string),
+        client_mac: client_mac.map(str::to_string),
+        device_name: device_name.map(str::to_string),
+        reason: reason.map(str::to_string),
+        created_by: created_by.to_string(),
+        created_at: now,
+        expires_at,
+    })
+}
+
 impl Database {
     /// Connection for writes (and for reads inside a write).
     fn writer(&self) -> MutexGuard<'_, Connection> {
@@ -875,33 +913,15 @@ impl Database {
         created_by: &str,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<ClientBypass> {
-        let conn = self.writer();
-        let now = Utc::now();
-        let exp_str = expires_at.map(|dt| dt.to_rfc3339());
-        conn.execute(
-            "INSERT INTO client_bypasses (client_ip, client_mac, device_name, reason, created_by, created_at, expires_at, revoked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-            params![
-                client_ip,
-                client_mac,
-                device_name,
-                reason,
-                created_by,
-                now.to_rfc3339(),
-                exp_str,
-            ],
-        )?;
-        let id = conn.last_insert_rowid();
-        Ok(ClientBypass {
-            id,
-            client_ip: client_ip.map(str::to_string),
-            client_mac: client_mac.map(str::to_string),
-            device_name: device_name.map(str::to_string),
-            reason: reason.map(str::to_string),
-            created_by: created_by.to_string(),
-            created_at: now,
+        insert_bypass(
+            &self.writer(),
+            client_ip,
+            client_mac,
+            device_name,
+            reason,
+            created_by,
             expires_at,
-        })
+        )
     }
 
     pub fn revoke_bypass(&self, id: i64) -> Result<()> {
@@ -1016,18 +1036,46 @@ impl Database {
         Ok(req)
     }
 
-    pub fn decide_bypass_request(
+    /// Approve a still-pending request and create its bypass in one
+    /// transaction. Returns `None` (nothing changed) if the request is no
+    /// longer pending, so a double click cannot create a second bypass.
+    pub fn approve_bypass_request(
         &self,
-        id: i64,
-        status: &str,
+        req: &BypassRequest,
         admin_note: Option<&str>,
-    ) -> Result<()> {
-        let conn = self.writer();
-        conn.execute(
-            "UPDATE bypass_requests SET status = ?1, decided_at = ?2, admin_note = ?3 WHERE id = ?4",
-            params![status, Utc::now().to_rfc3339(), admin_note, id],
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<Option<ClientBypass>> {
+        let mut conn = self.writer();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE bypass_requests SET status = 'approved', decided_at = ?1, admin_note = ?2
+             WHERE id = ?3 AND status = 'pending'",
+            params![Utc::now().to_rfc3339(), admin_note, req.id],
         )?;
-        Ok(())
+        if changed != 1 {
+            return Ok(None);
+        }
+        let bypass = insert_bypass(
+            &tx,
+            Some(&req.client_ip),
+            req.client_mac.as_deref(),
+            req.device_name.as_deref(),
+            req.reason.as_deref(),
+            "request",
+            expires_at,
+        )?;
+        tx.commit()?;
+        Ok(Some(bypass))
+    }
+
+    /// Reject a still-pending request. Returns `false` if it was not pending.
+    pub fn reject_bypass_request(&self, id: i64, admin_note: Option<&str>) -> Result<bool> {
+        let changed = self.writer().execute(
+            "UPDATE bypass_requests SET status = 'rejected', decided_at = ?1, admin_note = ?2
+             WHERE id = ?3 AND status = 'pending'",
+            params![Utc::now().to_rfc3339(), admin_note, id],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn list_recent_clients(&self) -> Result<Vec<(String, Option<String>, i64)>> {
