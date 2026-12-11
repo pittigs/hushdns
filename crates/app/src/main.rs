@@ -179,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
         arp,
         local_dns,
         login_throttle: Arc::new(dns_blocker_api::auth::LoginThrottle::new()),
+        bypass_request_limiter: Arc::new(dns_blocker_api::auth::RateLimiter::for_bypass_requests()),
         setup_token: Arc::new(SetupToken::new(setup_token)),
     };
 

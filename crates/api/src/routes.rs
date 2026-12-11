@@ -1,6 +1,6 @@
 use crate::auth::{
     build_session_cookie, extract_session_token, generate_session_token, hash_password,
-    verify_password, LoginThrottle, SetupToken,
+    verify_password, LoginThrottle, RateLimiter, SetupToken,
 };
 use crate::db::{BlocklistRecord, BypassRequest, CustomRule, Database, StatsSnapshot, StoredQuery};
 use crate::error::{is_constraint_violation, AppError};
@@ -38,6 +38,8 @@ pub struct AppState {
     pub arp: Arc<ArpTable>,
     pub local_dns: Arc<LocalDnsStore>,
     pub login_throttle: Arc<LoginThrottle>,
+    /// Per-IP request rate limit for the public bypass-request endpoint.
+    pub bypass_request_limiter: Arc<RateLimiter>,
     /// One-time first-run setup token; `None` inside once a password exists.
     pub setup_token: Arc<SetupToken>,
 }
@@ -618,6 +620,13 @@ async fn create_bypass_request(
     }
 
     let client_ip = extract_client_ip(&headers, peer);
+    if !state
+        .bypass_request_limiter
+        .try_acquire(&client_ip, std::time::Instant::now())
+    {
+        warn!("Bypass request rate limit hit for {client_ip}");
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
+    }
     let ip = client_ip.clone();
     let pending_count = state
         .db
@@ -1371,6 +1380,7 @@ mod tests {
             arp,
             local_dns,
             login_throttle: Arc::new(LoginThrottle::new()),
+            bypass_request_limiter: Arc::new(RateLimiter::for_bypass_requests()),
             setup_token: Arc::new(SetupToken::new(Some(TEST_SETUP_TOKEN.to_string()))),
         };
         (state, token)
@@ -1889,6 +1899,62 @@ mod tests {
                 &token,
                 r#"{"current_password":"old-secret","new_password":"new-secret"}"#,
             ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn test_bypass_request_rate_limit_per_ip() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state.clone());
+        let body = r#"{"duration_minutes":15}"#;
+
+        for i in 0..crate::auth::BYPASS_REQUEST_LIMIT {
+            let resp = app
+                .clone()
+                .oneshot(public_bypass_request([203, 0, 113, 20], body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "request {i}");
+            // Decide it so the separate 3-pending cap never triggers
+            let id = json_body(resp).await["id"].as_i64().unwrap();
+            state
+                .db
+                .decide_bypass_request(id, "rejected", None)
+                .unwrap();
+        }
+
+        let resp = app
+            .clone()
+            .oneshot(public_bypass_request([203, 0, 113, 20], body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Another client is not affected
+        let resp = app
+            .oneshot(public_bypass_request([203, 0, 113, 21], body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_pending_cap_still_applies() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state);
+        let body = r#"{"duration_minutes":15}"#;
+        for _ in 0..3 {
+            let resp = app
+                .clone()
+                .oneshot(public_bypass_request([203, 0, 113, 30], body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let resp = app
+            .oneshot(public_bypass_request([203, 0, 113, 30], body))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
