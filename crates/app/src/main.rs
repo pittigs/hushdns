@@ -76,8 +76,14 @@ struct Args {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, env = "DNS_SERVE_STALE")]
     serve_stale: bool,
 
-    /// How long past expiry a cache entry may still be served stale, in seconds.
-    #[arg(long, default_value_t = 86_400, env = "DNS_SERVE_STALE_WINDOW_SECS")]
+    /// How long past expiry a cache entry may still be served stale, in seconds
+    /// (at most 604800 = 7 days).
+    #[arg(
+        long,
+        default_value_t = 86_400,
+        env = "DNS_SERVE_STALE_WINDOW_SECS",
+        value_parser = clap::value_parser!(u64).range(0..=604_800)
+    )]
     serve_stale_window_secs: u64,
 
     /// Refresh frequently used cache entries shortly before they expire.
@@ -466,5 +472,17 @@ mod tests {
         .unwrap();
         assert!(!a.serve_stale && !a.prefetch && a.race_upstreams);
         assert_eq!(a.serve_stale_window_secs, 3600);
+    }
+
+    #[test]
+    fn serve_stale_window_is_capped_at_seven_days() {
+        let parse = |v: &str| {
+            Args::try_parse_from(["dns-blocker", "--serve-stale-window-secs", v])
+                .map(|a| a.serve_stale_window_secs)
+        };
+        assert_eq!(parse("0").unwrap(), 0);
+        assert_eq!(parse("604800").unwrap(), 604_800);
+        assert!(parse("604801").is_err());
+        assert!(parse("18446744073709551615").is_err());
     }
 }
