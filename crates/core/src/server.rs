@@ -266,7 +266,8 @@ impl DnsServer {
     }
 
     /// How long past expiry entries may be served stale (default 1 day,
-    /// [`crate::cache::DEFAULT_STALE_WINDOW`]). Applies to entries cached afterwards.
+    /// [`crate::cache::DEFAULT_STALE_WINDOW`], clamped to at most
+    /// [`crate::cache::MAX_STALE_WINDOW`] = 7 days). Applies to entries cached afterwards.
     pub fn set_serve_stale_window(&self, window: std::time::Duration) {
         self.cache.set_stale_window(window);
     }

@@ -12,6 +12,8 @@ pub const MAX_TTL_SECS: u32 = 3600;
 /// How long expired entries are kept for serve-stale by default (RFC 8767
 /// suggests 1-3 days).
 pub const DEFAULT_STALE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// Upper bound for the serve-stale window; larger values are clamped.
+pub const MAX_STALE_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// TTL written into stale answers (RFC 8767 section 4 recommends 30 s).
 pub const STALE_ANSWER_TTL_SECS: u32 = 30;
 
@@ -147,10 +149,11 @@ impl DnsCache {
     }
 
     /// How long past expiry an entry may still be served stale (default
-    /// [`DEFAULT_STALE_WINDOW`]). Applies to entries inserted afterwards.
+    /// [`DEFAULT_STALE_WINDOW`], at most [`MAX_STALE_WINDOW`]). Applies to
+    /// entries inserted afterwards.
     pub fn set_stale_window(&self, window: Duration) {
         self.stale_window_secs
-            .store(window.as_secs(), Ordering::Relaxed);
+            .store(window.min(MAX_STALE_WINDOW).as_secs(), Ordering::Relaxed);
     }
 
     /// Fresh hit, stale hit (serve-stale on and entry within the stale window)
@@ -207,7 +210,9 @@ impl DnsCache {
         let min = self.min_ttl_secs.load(Ordering::Relaxed);
         let ttl = Duration::from_secs(ttl_secs.clamp(min, MAX_TTL_SECS) as u64);
         let retain = if self.serve_stale_enabled() {
-            ttl + Duration::from_secs(self.stale_window_secs.load(Ordering::Relaxed))
+            ttl.saturating_add(Duration::from_secs(
+                self.stale_window_secs.load(Ordering::Relaxed),
+            ))
         } else {
             ttl
         };
@@ -480,6 +485,21 @@ mod tests {
         }
         let n = c.entry_count().await;
         assert!(n > 0 && n <= 10, "{n}");
+    }
+
+    #[tokio::test]
+    async fn huge_stale_window_is_clamped_and_does_not_panic() {
+        let c = DnsCache::new(100);
+        c.set_stale_window(Duration::from_secs(u64::MAX));
+        assert_eq!(
+            c.stale_window_secs.load(Ordering::Relaxed),
+            MAX_STALE_WINDOW.as_secs()
+        );
+        c.insert("k".into(), a_response(60), 60).await;
+        assert!(c.get("k", 1).await.is_some());
+        c.set_stale_window(Duration::MAX);
+        c.insert("k2".into(), a_response(60), 60).await;
+        assert!(c.get("k2", 1).await.is_some());
     }
 
     #[tokio::test]
