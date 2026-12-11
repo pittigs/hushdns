@@ -300,6 +300,7 @@ impl Database {
         }
 
         migrate_rollups(&mut conn)?;
+        migrate_session_token_hashes(&mut conn)?;
 
         // Remove legacy default blocklists if present (while preserving custom user-added URLs)
         conn.execute(
@@ -741,7 +742,11 @@ impl Database {
         let expires = now + Duration::hours(ttl_hours);
         conn.execute(
             "INSERT INTO admin_sessions (token, created_at, expires_at) VALUES (?1, ?2, ?3)",
-            params![token, now.to_rfc3339(), expires.to_rfc3339()],
+            params![
+                hash_session_token(token),
+                now.to_rfc3339(),
+                expires.to_rfc3339()
+            ],
         )?;
         Ok(())
     }
@@ -751,7 +756,7 @@ impl Database {
             .reader()
             .query_row(
                 "SELECT expires_at FROM admin_sessions WHERE token = ?1",
-                params![token],
+                params![hash_session_token(token)],
                 |r| r.get(0),
             )
             .optional()?;
@@ -774,7 +779,7 @@ impl Database {
         let conn = self.writer();
         conn.execute(
             "DELETE FROM admin_sessions WHERE token = ?1",
-            params![token],
+            params![hash_session_token(token)],
         )?;
         Ok(())
     }
@@ -1263,6 +1268,45 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
 
 /// Create the dashboard rollup tables and, if they are new, backfill them
 /// from the existing `query_logs` in one transaction (6i).
+/// Session tokens are stored only as a SHA-256 hex digest, so a copy of the
+/// database (backup, stolen disk) cannot be used to take over an admin session.
+/// Tokens are 256-bit random values, so a plain unsalted hash is sufficient.
+pub(crate) fn hash_session_token(token: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn is_session_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// One-time upgrade: hash session tokens that were stored in plaintext by older
+/// versions, in place, so existing admin logins keep working.
+fn migrate_session_token_hashes(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let plaintext: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT token FROM admin_sessions")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.filter_map(|r| r.ok())
+            .filter(|t| !is_session_hash(t))
+            .collect()
+    };
+    for token in &plaintext {
+        tx.execute(
+            "UPDATE admin_sessions SET token = ?1 WHERE token = ?2",
+            params![hash_session_token(token), token],
+        )?;
+    }
+    tx.commit()?;
+    if !plaintext.is_empty() {
+        info!(
+            "Migrated {} admin session token(s) to hashed storage",
+            plaintext.len()
+        );
+    }
+    Ok(())
+}
+
 fn migrate_rollups(conn: &mut Connection) -> Result<()> {
     if table_exists(conn, "stats_hourly")? {
         return Ok(());
@@ -1911,10 +1955,58 @@ mod tests {
         assert_eq!(stats_after.local_queries, 0);
         assert_eq!(stats_after.error_queries, 1);
     }
+
+    #[test]
+    fn session_tokens_are_stored_hashed_and_still_validate() {
+        let db = Database::open(":memory:").unwrap();
+        db.create_session("raw-token-value", 1).unwrap();
+        let stored: String = db
+            .reader()
+            .query_row("SELECT token FROM admin_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(stored, "raw-token-value");
+        assert!(is_session_hash(&stored));
+        assert!(db.validate_session("raw-token-value").unwrap());
+        assert!(
+            !db.validate_session(&stored).unwrap(),
+            "the stored hash is not a usable token"
+        );
+        db.delete_session("raw-token-value").unwrap();
+        assert!(!db.validate_session("raw-token-value").unwrap());
+    }
+
+    #[test]
+    fn plaintext_sessions_from_older_versions_are_migrated() {
+        let dir = std::env::temp_dir().join(format!("dnsb-sess-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Database::open(&path).unwrap();
+            // Simulate a row written by an older version (plaintext token)
+            let expires = (Utc::now() + Duration::hours(1)).to_rfc3339();
+            db.writer()
+                .execute(
+                    "INSERT INTO admin_sessions (token, created_at, expires_at) VALUES (?1, ?2, ?3)",
+                    params!["legacy-plain-token", Utc::now().to_rfc3339(), expires],
+                )
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert!(
+            db.validate_session("legacy-plain-token").unwrap(),
+            "login survives the upgrade"
+        );
+        let stored: String = db
+            .reader()
+            .query_row("SELECT token FROM admin_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert!(is_session_hash(&stored));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
-/// Dashboard benchmark (6i). Run with:
-/// `cargo test -p dns-blocker-api --release -- --ignored bench_dashboard --nocapture`
 #[cfg(test)]
 mod bench {
     use super::*;
