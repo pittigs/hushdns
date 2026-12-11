@@ -3,6 +3,7 @@ use crate::auth::{
     verify_password, LoginThrottle, SetupToken,
 };
 use crate::db::{BlocklistRecord, BypassRequest, CustomRule, Database, StatsSnapshot, StoredQuery};
+use crate::error::{is_constraint_violation, AppError};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
@@ -21,14 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use tracing::{error, info, warn};
-
-/// Map an internal failure to HTTP 500 while logging the cause, so database and
-/// filesystem errors are no longer silently discarded.
-fn internal<E: std::fmt::Display>(err: E) -> StatusCode {
-    error!("internal error: {err}");
-    StatusCode::INTERNAL_SERVER_ERROR
-}
+use tracing::{info, warn};
 
 #[derive(RustEmbed)]
 #[folder = "../../frontend/dist"]
@@ -270,7 +264,12 @@ pub async fn reload_all_filters(db: &Database, filter: &FilterEngine) -> anyhow:
         match filter.load_from_url(&list.url).await {
             Ok(count) => {
                 total_loaded += count;
-                let _ = db.update_blocklist_count(list.id, count);
+                if let Err(e) = db.update_blocklist_count(list.id, count) {
+                    warn!(
+                        "Failed to store rule count for blocklist '{}': {e:#}",
+                        list.name
+                    );
+                }
             }
             Err(e) => {
                 warn!("Failed to refresh blocklist '{}': {}", list.name, e);
@@ -309,13 +308,13 @@ pub fn sync_local_dns(db: &Database, local_dns: &LocalDnsStore) -> anyhow::Resul
     Ok(())
 }
 
-fn ensure_admin(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
+fn ensure_admin(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
     let token = extract_session_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let valid = state.db.validate_session(&token).map_err(internal)?;
+    let valid = state.db.validate_session(&token)?;
     if valid {
         Ok(())
     } else {
-        Err(StatusCode::UNAUTHORIZED)
+        Err(StatusCode::UNAUTHORIZED.into())
     }
 }
 
@@ -342,16 +341,15 @@ fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
 async fn auth_status(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<AuthStatusResponse>, StatusCode> {
-    let configured = state
-        .db
-        .get_setting("admin_password_hash")
-        .map_err(internal)?
-        .is_some();
+) -> Result<Json<AuthStatusResponse>, AppError> {
+    let configured = state.db.get_setting("admin_password_hash")?.is_some();
 
     let authenticated = if configured {
         if let Some(token) = extract_session_token(&headers) {
-            state.db.validate_session(&token).unwrap_or(false)
+            state.db.validate_session(&token).unwrap_or_else(|e| {
+                warn!("Session lookup failed in auth status: {e:#}");
+                false
+            })
         } else {
             false
         }
@@ -370,41 +368,35 @@ async fn auth_setup(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<AuthSetupPayload>,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, AppError> {
     let throttle_key = extract_client_ip(&headers, peer);
     let now = std::time::Instant::now();
     if !state.login_throttle.is_allowed(&throttle_key, now) {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
-    let existing = state
-        .db
-        .get_setting("admin_password_hash")
-        .map_err(internal)?;
+    let existing = state.db.get_setting("admin_password_hash")?;
     if existing.is_some() {
-        return Err(StatusCode::CONFLICT);
+        return Err(StatusCode::CONFLICT.into());
     }
     // First-run takeover protection: only someone who can read the server log
     // (and therefore the one-time token) may set the initial admin password.
     if !state.setup_token.verify(&payload.setup_token) {
         state.login_throttle.record_failure(&throttle_key, now);
         warn!("Rejected admin setup from {throttle_key}: missing or invalid setup token");
-        return Err(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN.into());
     }
     if payload.password.len() < 6 {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
-    let hash = hash_password(&payload.password).map_err(internal)?;
-    state
-        .db
-        .set_setting("admin_password_hash", &hash)
-        .map_err(internal)?;
+    let hash = hash_password(&payload.password)?;
+    state.db.set_setting("admin_password_hash", &hash)?;
     state.setup_token.consume();
     state.login_throttle.reset(&throttle_key);
 
-    let token = generate_session_token().map_err(internal)?;
-    state.db.create_session(&token, 168).map_err(internal)?;
+    let token = generate_session_token()?;
+    state.db.create_session(&token, 168)?;
 
     let cookie = build_session_cookie(&token, 168 * 3600);
     let mut resp = Json(ActionResult {
@@ -423,28 +415,29 @@ async fn auth_login(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<AuthPasswordPayload>,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, AppError> {
     let throttle_key = extract_client_ip(&headers, peer);
     let now = std::time::Instant::now();
     if !state.login_throttle.is_allowed(&throttle_key, now) {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     let stored = state
         .db
-        .get_setting("admin_password_hash")
-        .map_err(internal)?
+        .get_setting("admin_password_hash")?
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
     if !verify_password(&payload.password, &stored) {
         state.login_throttle.record_failure(&throttle_key, now);
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     state.login_throttle.reset(&throttle_key);
 
-    let _ = state.db.prune_expired_sessions();
-    let token = generate_session_token().map_err(internal)?;
-    state.db.create_session(&token, 168).map_err(internal)?;
+    if let Err(e) = state.db.prune_expired_sessions() {
+        warn!("Failed to prune expired sessions: {e:#}");
+    }
+    let token = generate_session_token()?;
+    state.db.create_session(&token, 168)?;
 
     let cookie = build_session_cookie(&token, 168 * 3600);
     let mut resp = Json(ActionResult {
@@ -460,7 +453,9 @@ async fn auth_login(
 
 async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(token) = extract_session_token(&headers) {
-        let _ = state.db.delete_session(&token);
+        if let Err(e) = state.db.delete_session(&token) {
+            warn!("Failed to delete session on logout: {e:#}");
+        }
     }
     let cookie = build_session_cookie("", 0);
     let mut resp = Json(ActionResult {
@@ -494,7 +489,7 @@ async fn public_me(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Result<Json<PublicMeResponse>, StatusCode> {
+) -> Result<Json<PublicMeResponse>, AppError> {
     let client_ip = extract_client_ip(&headers, peer);
     let client_mac = lookup_mac_with_fallback(&state.arp, &client_ip).await;
     let active_bypass = state
@@ -503,8 +498,7 @@ async fn public_me(
 
     let recent_requests = state
         .db
-        .list_bypass_requests_for_client(&client_ip, client_mac.as_deref())
-        .map_err(internal)?;
+        .list_bypass_requests_for_client(&client_ip, client_mac.as_deref())?;
 
     Ok(Json(PublicMeResponse {
         client_ip,
@@ -520,18 +514,15 @@ async fn create_bypass_request(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<CreateBypassRequestPayload>,
-) -> Result<Json<BypassRequest>, StatusCode> {
+) -> Result<Json<BypassRequest>, AppError> {
     if !(1..=1440).contains(&payload.duration_minutes) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     let client_ip = extract_client_ip(&headers, peer);
-    let pending_count = state
-        .db
-        .count_pending_requests_for_ip(&client_ip)
-        .map_err(internal)?;
+    let pending_count = state.db.count_pending_requests_for_ip(&client_ip)?;
     if pending_count >= 3 {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     let arp_mac = lookup_mac_with_fallback(&state.arp, &client_ip).await;
@@ -552,16 +543,13 @@ async fn create_bypass_request(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let created = state
-        .db
-        .create_bypass_request(
-            &client_ip,
-            resolved_mac.as_deref(),
-            device_name,
-            reason,
-            payload.duration_minutes,
-        )
-        .map_err(internal)?;
+    let created = state.db.create_bypass_request(
+        &client_ip,
+        resolved_mac.as_deref(),
+        device_name,
+        reason,
+        payload.duration_minutes,
+    )?;
 
     info!(
         "New bypass request #{} from {} (MAC: {:?}) for {} min",
@@ -575,13 +563,16 @@ async fn create_bypass_request(
 async fn get_stats(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<DashboardStatsResponse>, StatusCode> {
+) -> Result<Json<DashboardStatsResponse>, AppError> {
     ensure_admin(&state, &headers)?;
 
-    let stats = state.db.get_stats().map_err(internal)?;
+    let stats = state.db.get_stats()?;
     let (blocked_rules_count, allowed_rules_count) = state.filter.count_rules();
     let cache_entries = state.dns_server.cache().entry_count().await;
-    let pending_requests_count = state.db.count_pending_requests().unwrap_or(0);
+    let pending_requests_count = state.db.count_pending_requests().unwrap_or_else(|e| {
+        warn!("Failed to count pending bypass requests: {e:#}");
+        0
+    });
     let active_bypasses_count = state.bypass.list_active().len();
 
     Ok(Json(DashboardStatsResponse {
@@ -600,7 +591,7 @@ async fn set_pause(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<PausePayload>,
-) -> Result<Json<ActionResult>, StatusCode> {
+) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers)?;
     state.filter.set_paused(payload.paused);
     info!("DNS blocking paused = {}", payload.paused);
@@ -618,22 +609,21 @@ async fn get_queries(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<QueryParams>,
-) -> Result<Json<Vec<StoredQuery>>, StatusCode> {
+) -> Result<Json<Vec<StoredQuery>>, AppError> {
     ensure_admin(&state, &headers)?;
     let limit = params.limit.unwrap_or(100);
     let rows = state
         .db
-        .get_queries(limit, params.search.as_deref(), params.status.as_deref())
-        .map_err(internal)?;
+        .get_queries(limit, params.search.as_deref(), params.status.as_deref())?;
     Ok(Json(rows))
 }
 
 async fn get_rules(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<CustomRule>>, StatusCode> {
+) -> Result<Json<Vec<CustomRule>>, AppError> {
     ensure_admin(&state, &headers)?;
-    let rules = state.db.list_rules().map_err(internal)?;
+    let rules = state.db.list_rules()?;
     Ok(Json(rules))
 }
 
@@ -641,7 +631,7 @@ async fn add_rule(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<RulePayload>,
-) -> Result<Json<ActionResult>, StatusCode> {
+) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers)?;
     let domain = payload
         .domain
@@ -649,14 +639,14 @@ async fn add_rule(
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if domain.is_empty() || !domain.contains('.') {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let rule_type = match payload.rule_type.as_str() {
         "allow" | "whitelist" => "allow",
         _ => "block",
     };
 
-    state.db.upsert_rule(&domain, rule_type).map_err(internal)?;
+    state.db.upsert_rule(&domain, rule_type)?;
 
     if rule_type == "allow" {
         state.filter.remove_blocked(&domain);
@@ -676,9 +666,9 @@ async fn delete_rule(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(domain): Path<String>,
-) -> Result<Json<ActionResult>, StatusCode> {
+) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers)?;
-    state.db.delete_rule(&domain).map_err(internal)?;
+    state.db.delete_rule(&domain)?;
     state.filter.remove_blocked(&domain);
     state.filter.remove_allowed(&domain);
 
@@ -691,9 +681,9 @@ async fn delete_rule(
 async fn get_lists(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<BlocklistRecord>>, StatusCode> {
+) -> Result<Json<Vec<BlocklistRecord>>, AppError> {
     ensure_admin(&state, &headers)?;
-    let lists = state.db.list_blocklists().map_err(internal)?;
+    let lists = state.db.list_blocklists()?;
     Ok(Json(lists))
 }
 
@@ -701,18 +691,24 @@ async fn add_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<AddListPayload>,
-) -> Result<Json<ActionResult>, StatusCode> {
+) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers)?;
     if payload.name.trim().is_empty() || !payload.url.trim().starts_with("http") {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
-    let id = state
-        .db
-        .add_blocklist(&payload.name, &payload.url)
-        .map_err(|_| StatusCode::CONFLICT)?;
+    let id = match state.db.add_blocklist(&payload.name, &payload.url) {
+        Ok(id) => id,
+        Err(e) if is_constraint_violation(&e) => return Err(StatusCode::CONFLICT.into()),
+        Err(e) => return Err(e.into()),
+    };
 
-    if let Ok(count) = state.filter.load_from_url(payload.url.trim()).await {
-        let _ = state.db.update_blocklist_count(id, count);
+    match state.filter.load_from_url(payload.url.trim()).await {
+        Ok(count) => {
+            if let Err(e) = state.db.update_blocklist_count(id, count) {
+                warn!("Failed to store rule count for new blocklist #{id}: {e:#}");
+            }
+        }
+        Err(e) => warn!("Failed to load new blocklist '{}': {e:#}", payload.name),
     }
 
     Ok(Json(ActionResult {
@@ -726,17 +722,16 @@ async fn toggle_list(
     headers: HeaderMap,
     Path(id): Path<i64>,
     Json(payload): Json<ToggleListPayload>,
-) -> Result<Json<ActionResult>, StatusCode> {
+) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers)?;
-    state
-        .db
-        .toggle_blocklist(id, payload.enabled)
-        .map_err(internal)?;
+    state.db.toggle_blocklist(id, payload.enabled)?;
 
     let db = state.db.clone();
     let filter = state.filter.clone();
     tokio::spawn(async move {
-        let _ = reload_all_filters(&db, &filter).await;
+        if let Err(e) = reload_all_filters(&db, &filter).await {
+            warn!("Filter reload after blocklist change failed: {e:#}");
+        }
     });
 
     Ok(Json(ActionResult {
@@ -749,14 +744,16 @@ async fn delete_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<Json<ActionResult>, StatusCode> {
+) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers)?;
-    state.db.delete_blocklist(id).map_err(internal)?;
+    state.db.delete_blocklist(id)?;
 
     let db = state.db.clone();
     let filter = state.filter.clone();
     tokio::spawn(async move {
-        let _ = reload_all_filters(&db, &filter).await;
+        if let Err(e) = reload_all_filters(&db, &filter).await {
+            warn!("Filter reload after blocklist change failed: {e:#}");
+        }
     });
 
     Ok(Json(ActionResult {
@@ -768,11 +765,9 @@ async fn delete_list(
 async fn refresh_lists(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ActionResult>, StatusCode> {
+) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers)?;
-    let count = reload_all_filters(&state.db, &state.filter)
-        .await
-        .map_err(internal)?;
+    let count = reload_all_filters(&state.db, &state.filter).await?;
 
     Ok(Json(ActionResult {
         ok: true,
@@ -785,7 +780,7 @@ async fn refresh_lists(
 async fn admin_clients(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<KnownClient>>, StatusCode> {
+) -> Result<Json<Vec<KnownClient>>, AppError> {
     ensure_admin(&state, &headers)?;
     state.arp.refresh().await;
 
@@ -794,7 +789,7 @@ async fn admin_clients(
         merged.insert(ip, (Some(mac), 0));
     }
 
-    let recent = state.db.list_recent_clients().map_err(internal)?;
+    let recent = state.db.list_recent_clients()?;
     for (ip, mac, count) in recent {
         merged
             .entry(ip)
@@ -827,9 +822,9 @@ async fn admin_clients(
 async fn admin_list_bypass_requests(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<BypassRequest>>, StatusCode> {
+) -> Result<Json<Vec<BypassRequest>>, AppError> {
     ensure_admin(&state, &headers)?;
-    let list = state.db.list_all_bypass_requests().map_err(internal)?;
+    let list = state.db.list_all_bypass_requests()?;
     Ok(Json(list))
 }
 
@@ -838,12 +833,11 @@ async fn admin_approve_bypass_request(
     headers: HeaderMap,
     Path(id): Path<i64>,
     Json(payload): Json<ApproveBypassPayload>,
-) -> Result<Json<ClientBypass>, StatusCode> {
+) -> Result<Json<ClientBypass>, AppError> {
     ensure_admin(&state, &headers)?;
     let req = state
         .db
-        .get_bypass_request(id)
-        .map_err(internal)?
+        .get_bypass_request(id)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let minutes = payload
@@ -852,29 +846,23 @@ async fn admin_approve_bypass_request(
         .clamp(1, 10_080);
     let expires_at = Some(Utc::now() + Duration::minutes(minutes));
 
-    let bypass = state
-        .db
-        .create_bypass(
-            Some(&req.client_ip),
-            req.client_mac.as_deref(),
-            req.device_name.as_deref(),
-            req.reason.as_deref(),
-            "request",
-            expires_at,
-        )
-        .map_err(internal)?;
+    let bypass = state.db.create_bypass(
+        Some(&req.client_ip),
+        req.client_mac.as_deref(),
+        req.device_name.as_deref(),
+        req.reason.as_deref(),
+        "request",
+        expires_at,
+    )?;
 
     let admin_note = payload
         .admin_note
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    state
-        .db
-        .decide_bypass_request(id, "approved", admin_note)
-        .map_err(internal)?;
+    state.db.decide_bypass_request(id, "approved", admin_note)?;
 
-    sync_bypasses(&state.db, &state.bypass).map_err(internal)?;
+    sync_bypasses(&state.db, &state.bypass)?;
     info!(
         "Approved bypass request #{} -> bypass #{} for IP {} (MAC: {:?}) for {} min",
         id, bypass.id, req.client_ip, req.client_mac, minutes
@@ -887,12 +875,11 @@ async fn admin_reject_bypass_request(
     headers: HeaderMap,
     Path(id): Path<i64>,
     Json(payload): Json<RejectBypassPayload>,
-) -> Result<Json<ActionResult>, StatusCode> {
+) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers)?;
     let _req = state
         .db
-        .get_bypass_request(id)
-        .map_err(internal)?
+        .get_bypass_request(id)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let admin_note = payload
@@ -900,10 +887,7 @@ async fn admin_reject_bypass_request(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    state
-        .db
-        .decide_bypass_request(id, "rejected", admin_note)
-        .map_err(internal)?;
+    state.db.decide_bypass_request(id, "rejected", admin_note)?;
 
     Ok(Json(ActionResult {
         ok: true,
@@ -914,9 +898,9 @@ async fn admin_reject_bypass_request(
 async fn admin_list_bypasses(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ClientBypass>>, StatusCode> {
+) -> Result<Json<Vec<ClientBypass>>, AppError> {
     ensure_admin(&state, &headers)?;
-    let list = state.db.list_active_bypasses().map_err(internal)?;
+    let list = state.db.list_active_bypasses()?;
     Ok(Json(list))
 }
 
@@ -924,7 +908,7 @@ async fn admin_create_bypass(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<CreateAdminBypassPayload>,
-) -> Result<Json<ClientBypass>, StatusCode> {
+) -> Result<Json<ClientBypass>, AppError> {
     ensure_admin(&state, &headers)?;
 
     let clean_ip = match payload.client_ip.as_deref().map(str::trim) {
@@ -942,7 +926,7 @@ async fn admin_create_bypass(
     };
 
     if clean_ip.is_none() && clean_mac.is_none() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     let expires_at = match payload.duration_minutes {
@@ -961,19 +945,16 @@ async fn admin_create_bypass(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let bypass = state
-        .db
-        .create_bypass(
-            clean_ip.as_deref(),
-            clean_mac.as_deref(),
-            device_name,
-            reason,
-            "admin",
-            expires_at,
-        )
-        .map_err(internal)?;
+    let bypass = state.db.create_bypass(
+        clean_ip.as_deref(),
+        clean_mac.as_deref(),
+        device_name,
+        reason,
+        "admin",
+        expires_at,
+    )?;
 
-    sync_bypasses(&state.db, &state.bypass).map_err(internal)?;
+    sync_bypasses(&state.db, &state.bypass)?;
     info!(
         "Admin created bypass #{} for IP={:?}, MAC={:?}",
         bypass.id, bypass.client_ip, bypass.client_mac
@@ -985,10 +966,10 @@ async fn admin_revoke_bypass(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<Json<ActionResult>, StatusCode> {
+) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers)?;
-    state.db.revoke_bypass(id).map_err(internal)?;
-    sync_bypasses(&state.db, &state.bypass).map_err(internal)?;
+    state.db.revoke_bypass(id)?;
+    sync_bypasses(&state.db, &state.bypass)?;
     Ok(Json(ActionResult {
         ok: true,
         message: "Freigabe widerrufen".to_string(),
@@ -1016,9 +997,9 @@ fn is_valid_local_domain(domain: &str) -> bool {
 async fn admin_list_local_dns(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<LocalDnsRecord>>, StatusCode> {
+) -> Result<Json<Vec<LocalDnsRecord>>, AppError> {
     ensure_admin(&state, &headers)?;
-    let records = state.db.list_local_dns().map_err(internal)?;
+    let records = state.db.list_local_dns()?;
     Ok(Json(records))
 }
 
@@ -1026,7 +1007,7 @@ async fn admin_upsert_local_dns(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<UpsertLocalDnsPayload>,
-) -> Result<Json<LocalDnsRecord>, StatusCode> {
+) -> Result<Json<LocalDnsRecord>, AppError> {
     ensure_admin(&state, &headers)?;
 
     let domain = payload
@@ -1035,7 +1016,7 @@ async fn admin_upsert_local_dns(
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if !is_valid_local_domain(&domain) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     let record_type = payload.record_type.trim().to_ascii_uppercase();
@@ -1052,16 +1033,15 @@ async fn admin_upsert_local_dns(
             .parse::<Ipv6Addr>()
             .map_err(|_| StatusCode::BAD_REQUEST)?
             .to_string(),
-        _ => return Err(StatusCode::BAD_REQUEST),
+        _ => return Err(StatusCode::BAD_REQUEST.into()),
     };
 
     let ttl = payload.ttl.unwrap_or(300).clamp(10, 86400) as u32;
 
     let record = state
         .db
-        .upsert_local_dns(&domain, &record_type, &clean_value, ttl)
-        .map_err(internal)?;
-    sync_local_dns(&state.db, &state.local_dns).map_err(internal)?;
+        .upsert_local_dns(&domain, &record_type, &clean_value, ttl)?;
+    sync_local_dns(&state.db, &state.local_dns)?;
 
     info!(
         "Upserted Local DNS record #{}: {} {} -> {} (ttl={}s)",
@@ -1074,10 +1054,10 @@ async fn admin_delete_local_dns(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<Json<ActionResult>, StatusCode> {
+) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers)?;
-    state.db.delete_local_dns(id).map_err(internal)?;
-    sync_local_dns(&state.db, &state.local_dns).map_err(internal)?;
+    state.db.delete_local_dns(id)?;
+    sync_local_dns(&state.db, &state.local_dns)?;
     Ok(Json(ActionResult {
         ok: true,
         message: "Local DNS record deleted".to_string(),
@@ -1087,7 +1067,7 @@ async fn admin_delete_local_dns(
 async fn admin_get_upstreams(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<UpstreamsResponse>, StatusCode> {
+) -> Result<Json<UpstreamsResponse>, AppError> {
     ensure_admin(&state, &headers)?;
     Ok(Json(UpstreamsResponse {
         upstreams: state.dns_server.current_upstreams(),
@@ -1098,7 +1078,7 @@ async fn admin_set_upstreams(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<UpdateUpstreamsPayload>,
-) -> Result<Json<UpdateUpstreamsResponse>, StatusCode> {
+) -> Result<Json<UpdateUpstreamsResponse>, AppError> {
     ensure_admin(&state, &headers)?;
 
     let cleaned: Vec<String> = payload
@@ -1107,7 +1087,7 @@ async fn admin_set_upstreams(
         .map(|s| s.trim().to_string())
         .collect();
     if cleaned.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     for entry in &cleaned {
@@ -1118,7 +1098,7 @@ async fn admin_set_upstreams(
         Arc::new(UpstreamResolver::new(&cleaned).map_err(|_| StatusCode::BAD_REQUEST)?);
     let active = new_resolver.configured_upstreams();
 
-    state.db.set_upstreams_setting(&active).map_err(internal)?;
+    state.db.set_upstreams_setting(&active)?;
 
     state.dns_server.replace_upstream(new_resolver);
     info!("Updated live DNS upstreams: {:?}", active);
@@ -1133,12 +1113,12 @@ async fn admin_test_upstream(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<TestUpstreamPayload>,
-) -> Result<Json<TestUpstreamResponse>, StatusCode> {
+) -> Result<Json<TestUpstreamResponse>, AppError> {
     ensure_admin(&state, &headers)?;
 
     let trimmed = payload.upstream.trim();
     if trimmed.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     let canonical_name = UpstreamProtocol::parse(trimmed)
@@ -1170,13 +1150,13 @@ async fn ws_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<WsQueryParams>,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, AppError> {
     let token = extract_session_token(&headers).or(query.token);
     let Some(t) = token else {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     };
-    if !state.db.validate_session(&t).unwrap_or(false) {
-        return Err(StatusCode::UNAUTHORIZED);
+    if !state.db.validate_session(&t)? {
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     Ok(ws.on_upgrade(move |socket| handle_ws(socket, state)))
 }
@@ -1537,6 +1517,30 @@ mod tests {
         let test_err = json_body(resp).await;
         assert_eq!(test_err["ok"], false);
         assert!(test_err["error"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_add_duplicate_blocklist_is_conflict() {
+        let (state, token) = test_app_state();
+        let app = build_router(state);
+        let body = format!(
+            r#"{{"name":"dup","url":"{}"}}"#,
+            crate::db::HAGEZI_PRO_PLUS_URL
+        );
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/lists")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
     }
 
     fn setup_request(body: &str) -> Request<Body> {
