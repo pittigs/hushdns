@@ -247,14 +247,19 @@ fn resolve_initial_upstreams(
     Ok(Arc::new(resolver))
 }
 
+/// Retention for query logs, rollups and bypass history (privacy, 3h).
+const RETENTION_DAYS: i64 = 30;
+
 fn spawn_maintenance_task(db: Database, filter: Arc<FilterEngine>, skip_initial_sync: bool) {
     tokio::spawn(async move {
         let twelve_hours = std::time::Duration::from_secs(12 * 3600);
         let twenty_four_hours = std::time::Duration::from_secs(24 * 3600);
         let mut blocklist_interval =
             tokio::time::interval_at(tokio::time::Instant::now() + twelve_hours, twelve_hours);
+        // First prune shortly after startup: a process restarted more often
+        // than every 24h would otherwise never enforce the retention period.
         let mut prune_interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + twenty_four_hours,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(300),
             twenty_four_hours,
         );
         blocklist_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -272,9 +277,15 @@ fn spawn_maintenance_task(db: Database, filter: Arc<FilterEngine>, skip_initial_
                 }
                 _ = prune_interval.tick() => {
                     info!("Running scheduled 24h database maintenance");
-                    match db.call(|db| db.prune_old_queries(30)).await {
-                        Ok(deleted) => info!("Pruned {} query logs older than 30 days", deleted),
+                    match db.call(|db| db.prune_old_queries(RETENTION_DAYS)).await {
+                        Ok(deleted) => info!("Pruned {deleted} query logs older than {RETENTION_DAYS} days"),
                         Err(e) => warn!("Failed to prune old query logs: {:#}", e),
+                    }
+                    match db.call(|db| db.prune_old_bypass_data(RETENTION_DAYS)).await {
+                        Ok((requests, bypasses)) => info!(
+                            "Pruned {requests} bypass requests and {bypasses} inactive bypasses older than {RETENTION_DAYS} days"
+                        ),
+                        Err(e) => warn!("Failed to prune old bypass data: {:#}", e),
                     }
                     if let Err(e) = db.call(|db| db.prune_expired_sessions()).await {
                         warn!("Failed to prune expired sessions: {:#}", e);

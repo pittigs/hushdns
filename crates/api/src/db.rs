@@ -1086,6 +1086,29 @@ impl Database {
         Ok(deleted)
     }
 
+    /// Privacy retention for bypass data: deletes bypass requests whose last
+    /// activity (decision, or creation if never decided) is older than
+    /// `days`, and client bypasses that are revoked or expired and older
+    /// than `days`. Active bypasses are never touched.
+    /// Returns `(requests_deleted, bypasses_deleted)`.
+    pub fn prune_old_bypass_data(&self, days: i64) -> Result<(usize, usize)> {
+        let cutoff = (Utc::now() - Duration::days(days.max(0))).to_rfc3339();
+        let mut conn = self.writer();
+        let tx = conn.transaction()?;
+        let requests = tx.execute(
+            "DELETE FROM bypass_requests WHERE COALESCE(decided_at, created_at) < ?1",
+            params![cutoff],
+        )?;
+        let bypasses = tx.execute(
+            "DELETE FROM client_bypasses
+             WHERE (expires_at IS NOT NULL AND expires_at < ?1)
+                OR (revoked = 1 AND created_at < ?1)",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok((requests, bypasses))
+    }
+
     /// Write the buffered events on the blocking pool (writer connection only,
     /// so concurrent dashboard reads are unaffected).
     async fn flush_batch(&self, buffer: &mut Vec<QueryEvent>) {
@@ -1342,6 +1365,42 @@ mod tests {
         // Re-opening must not try to add the column twice
         Database::open(&path).unwrap();
         cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn test_prune_old_bypass_data_keeps_recent_and_active() {
+        let db = Database::open(":memory:").unwrap();
+        let old = (Utc::now() - Duration::days(40)).to_rfc3339();
+        let recent = (Utc::now() - Duration::days(2)).to_rfc3339();
+        let future = (Utc::now() + Duration::days(400)).to_rfc3339();
+        {
+            let conn = db.writer();
+            conn.execute_batch(&format!(
+                "INSERT INTO bypass_requests (client_ip, duration_minutes, status, created_at, decided_at)
+                 VALUES ('10.0.0.1', 30, 'rejected', '{old}', '{old}'),   -- old decided: pruned
+                        ('10.0.0.2', 30, 'approved', '{old}', '{recent}'),-- decided recently: kept
+                        ('10.0.0.3', 30, 'pending',  '{old}', NULL),      -- stale pending: pruned
+                        ('10.0.0.4', 30, 'pending',  '{recent}', NULL);   -- kept
+                 INSERT INTO client_bypasses (client_ip, created_by, created_at, expires_at, revoked)
+                 VALUES ('10.0.0.1', 'admin', '{old}', '{old}', 0),       -- long expired: pruned
+                        ('10.0.0.2', 'admin', '{old}', NULL, 1),          -- revoked long ago: pruned
+                        ('10.0.0.3', 'admin', '{old}', NULL, 0),          -- permanent active: kept
+                        ('10.0.0.4', 'admin', '{old}', '{future}', 0),    -- still active: kept
+                        ('10.0.0.5', 'admin', '{recent}', '{recent}', 0); -- recently expired: kept"
+            ))
+            .unwrap();
+        }
+        assert_eq!(db.prune_old_bypass_data(30).unwrap(), (2, 2));
+        let ips: Vec<String> = db
+            .list_all_bypass_requests()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.client_ip)
+            .collect();
+        assert_eq!(ips.len(), 2);
+        assert!(ips.contains(&"10.0.0.2".to_string()));
+        assert!(ips.contains(&"10.0.0.4".to_string()));
+        assert_eq!(db.list_active_bypasses().unwrap().len(), 2);
     }
 
     #[test]
