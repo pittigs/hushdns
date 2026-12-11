@@ -128,13 +128,7 @@ impl UpstreamResolver {
             SocketAddr::new(IpAddr::V4(DNS_SB_IPV4_2), 443),
         ];
 
-        let http_client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(Duration::from_secs(5))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .resolve_to_addrs("doh.dns.sb", &dns_sb_addrs)
-            .build()
-            .context("Failed to build DoH HTTP client")?;
+        let http_client = build_doh_client(&dns_sb_addrs)?;
 
         // Prepare QUIC client endpoint only if any DoQ upstream is configured
         let has_doq = upstreams
@@ -350,6 +344,41 @@ impl UpstreamResolver {
             debug!("Ignoring UDP reply with mismatched ID from {}", addr);
         }
     }
+}
+
+/// HTTP client for DoH, tuned so that one warm connection per upstream is
+/// reused across queries instead of paying TCP + TLS (+ ALPN/h2 setup), i.e.
+/// 2-3 extra RTTs, again after quiet periods.
+fn build_doh_client(dns_sb_addrs: &[SocketAddr]) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        // Whole-request budget (connect + TLS + exchange) before failover.
+        .timeout(Duration::from_secs(5))
+        // A dead/unreachable upstream should fail fast so failover kicks in;
+        // a healthy TCP+TLS handshake is well under this.
+        .connect_timeout(Duration::from_secs(3))
+        // Keep idle pooled connections much longer than reqwest's 90 s default.
+        // Home networks often go minutes without a cache miss; dropping the
+        // connection then would make the next miss pay a full handshake. The
+        // server may still close it earlier, in which case we just reconnect.
+        .pool_idle_timeout(Duration::from_secs(300))
+        // DoH servers speak HTTP/2: all queries multiplex over one connection,
+        // so a single idle connection per host is all we need to keep.
+        .pool_max_idle_per_host(2)
+        // HTTP/2 PING every 30 s, also while no request is in flight. This keeps
+        // NAT/conntrack entries and middleboxes from silently dropping the idle
+        // connection (common NAT UDP/TCP idle timeouts are 30-300 s) and detects
+        // a dead connection proactively, instead of on the next client query.
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
+        // TCP-level keepalive as a backstop for HTTP/1.1 fallbacks.
+        .tcp_keepalive(Duration::from_secs(60))
+        // DNS messages are tiny; don't let Nagle delay them.
+        .tcp_nodelay(true)
+        .resolve_to_addrs("doh.dns.sb", dns_sb_addrs)
+        .build()
+        .context("Failed to build DoH HTTP client")
 }
 
 fn build_doq_endpoint() -> Result<Endpoint> {
@@ -607,5 +636,90 @@ mod tests {
         let msg = Message::from_vec(&resp).unwrap();
         assert_eq!(msg.id(), 0x4242);
         assert_eq!(msg.answers()[0].data().unwrap().to_string(), "9.9.9.9");
+    }
+
+    /// Minimal HTTP/1.1 DoH responder that counts accepted TCP connections.
+    async fn spawn_counting_doh_server() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let counter = conns.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        // Read one request: headers, then Content-Length body.
+                        let header_end = loop {
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break p + 4;
+                            }
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        };
+                        let headers =
+                            String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+                        let body_len: usize = headers
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map(|v| v.trim().parse().unwrap())
+                            .unwrap_or(0);
+                        while buf.len() < header_end + body_len {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let req =
+                            Message::from_vec(&buf[header_end..header_end + body_len]).unwrap();
+                        buf.drain(..header_end + body_len);
+                        let mut resp = Message::new();
+                        resp.set_id(req.id())
+                            .set_message_type(MessageType::Response)
+                            .set_response_code(ResponseCode::NoError);
+                        let body = resp.to_vec().unwrap();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(head.as_bytes()).await.is_err()
+                            || stream.write_all(&body).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, conns)
+    }
+
+    #[tokio::test]
+    async fn doh_connection_is_reused_after_idle_gap() {
+        use std::sync::atomic::Ordering;
+        let (addr, conns) = spawn_counting_doh_server().await;
+        let r = UpstreamResolver::new(&["udp://127.0.0.1:9".to_string()]).unwrap();
+        let url = format!("http://{addr}/dns-query");
+
+        let pkt = query_packet("warm.example.", RecordType::A, 1);
+        r.query_doh(&url, &pkt).await.unwrap();
+        // Idle for a while (longer than typical short keep-alive defaults of
+        // some clients) - the pooled connection must still be used.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let pkt = query_packet("warm.example.", RecordType::A, 2);
+        let resp = r.query_doh(&url, &pkt).await.unwrap();
+        assert_eq!(Message::from_vec(&resp).unwrap().id(), 2);
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "TCP connection must be reused"
+        );
     }
 }
