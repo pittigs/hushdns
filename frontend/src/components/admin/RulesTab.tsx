@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { Trash2 } from 'lucide-react';
 import { api, CustomRule } from '../../api';
 import type { AdminTabContext } from './types';
+import { btnIconDanger, btnPrimary, input, panel, table, tbody, td, th, thead } from '../ui';
 
 interface RulesTabProps extends AdminTabContext {
   rules: CustomRule[];
@@ -37,11 +38,8 @@ export default function RulesTab({ rules, onChanged, showToast, reportError }: R
   };
 
   return (
-    <div className="space-y-6">
-      <form
-        onSubmit={handleAddRule}
-        className="space-y-2 rounded-2xl border border-slate-800 bg-slate-900/60 p-4"
-      >
+    <div className="space-y-5">
+      <form onSubmit={handleAddRule} className={`${panel} space-y-2 p-4`}>
         <div className="flex flex-wrap items-center gap-3">
           <label htmlFor="new-rule-domain" className="sr-only">
             Domain
@@ -52,7 +50,7 @@ export default function RulesTab({ rules, onChanged, showToast, reportError }: R
             value={newRuleDomain}
             onChange={(e) => setNewRuleDomain(e.target.value)}
             placeholder="z. B. ads.example.com"
-            className="min-w-[220px] flex-1 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+            className={`${input} min-w-[220px] flex-1 font-mono placeholder:font-sans`}
           />
           <label htmlFor="new-rule-type" className="sr-only">
             Regeltyp
@@ -61,64 +59,61 @@ export default function RulesTab({ rules, onChanged, showToast, reportError }: R
             id="new-rule-type"
             value={newRuleType}
             onChange={(e) => setNewRuleType(e.target.value as 'block' | 'allow')}
-            className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-200"
+            className={input}
           >
             <option value="block">Blacklist (Blockieren)</option>
             <option value="allow">Whitelist (Immer erlauben)</option>
           </select>
-          <button
-            type="submit"
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 hover:bg-emerald-400"
-          >
-            <Plus className="h-4 w-4" /> Hinzufügen
+          <button type="submit" className={btnPrimary}>
+            Hinzufügen
           </button>
         </div>
-        <p className="text-xs text-slate-400">
-          Hinweis: Die Eingabe von <code className="text-slate-200">example.com</code> blockiert
-          automatisch auch alle Subdomains wie <code className="text-slate-200">*.example.com</code>
-          . Whitelist-Regeln haben immer Vorrang.
+        <p className="text-sm text-muted">
+          Hinweis: Die Eingabe von <code className="font-mono text-ink">example.com</code> blockiert
+          automatisch auch alle Subdomains wie{' '}
+          <code className="font-mono text-ink">*.example.com</code>. Whitelist-Regeln haben immer
+          Vorrang.
         </p>
       </form>
 
-      <div className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/60">
-        <table className="w-full text-left text-sm">
-          <thead className="border-b border-slate-800 bg-slate-900 text-xs uppercase text-slate-400">
+      <div className={`${panel} overflow-x-auto`}>
+        <table className={table}>
+          <thead className={thead}>
             <tr>
-              <th className="px-4 py-3">Domain</th>
-              <th className="px-4 py-3">Typ</th>
-              <th className="px-4 py-3 text-right">Entfernen</th>
+              <th className={th}>Domain</th>
+              <th className={th}>Typ</th>
+              <th className={`${th} text-right`}>Entfernen</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800/70">
+          <tbody className={tbody}>
             {rules.length === 0 ? (
               <tr>
-                <td colSpan={3} className="px-4 py-8 text-center text-slate-400">
+                <td colSpan={3} className="px-4 py-8 text-center text-muted">
                   Noch keine eigenen Regeln angelegt.
                 </td>
               </tr>
             ) : (
               rules.map((r) => (
                 <tr key={r.id}>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-100">{r.domain}</td>
-                  <td className="px-4 py-3">
+                  <td className={`${td} font-mono text-ink`}>{r.domain}</td>
+                  <td className={td}>
                     <span
-                      className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                        r.rule_type === 'allow'
-                          ? 'bg-emerald-500/15 text-emerald-300'
-                          : 'bg-rose-500/15 text-rose-300'
+                      className={`inline-flex items-center gap-1.5 text-sm ${
+                        r.rule_type === 'allow' ? 'text-ok' : 'text-signal'
                       }`}
                     >
                       {r.rule_type === 'allow' ? 'Whitelist' : 'Blacklist'}
                     </span>
                   </td>
-                  <td className="px-4 py-3 text-right">
+                  <td className={`${td} py-1.5 text-right`}>
                     <button
+                      type="button"
                       onClick={() => handleDeleteRule(r.domain)}
-                      className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+                      className={btnIconDanger}
                       title="Entfernen"
                       aria-label={`Regel für ${r.domain} entfernen`}
                     >
-                      <Trash2 className="h-4 w-4" />
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
                     </button>
                   </td>
                 </tr>

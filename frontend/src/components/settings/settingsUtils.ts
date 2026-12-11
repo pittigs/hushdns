@@ -29,29 +29,30 @@ export function validateUpstreamUrl(raw: string): string | null {
   return null;
 }
 
+/** Protocol label + text colour; plain UDP is unencrypted and shown in warn. */
 export function getProtocolBadge(upstream: string): { label: string; badgeClass: string } {
   const lower = upstream.toLowerCase();
   if (lower.startsWith('https://')) {
     return {
       label: 'DoH',
-      badgeClass: 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/30',
+      badgeClass: 'text-ink',
     };
   }
   if (lower.startsWith('quic://')) {
     return {
       label: 'DoQ',
-      badgeClass: 'bg-indigo-500/15 text-indigo-300 ring-indigo-500/30',
+      badgeClass: 'text-ink',
     };
   }
   if (lower.startsWith('udp://')) {
     return {
       label: 'UDP',
-      badgeClass: 'bg-amber-500/15 text-amber-300 ring-amber-500/30',
+      badgeClass: 'text-warn',
     };
   }
   return {
     label: 'DNS',
-    badgeClass: 'bg-slate-700/60 text-slate-300 ring-slate-600/50',
+    badgeClass: 'text-muted',
   };
 }
 

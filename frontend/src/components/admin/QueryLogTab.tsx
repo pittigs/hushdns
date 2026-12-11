@@ -1,7 +1,9 @@
 import React from 'react';
-import { Ban, CheckCircle2, Search } from 'lucide-react';
+import { Search } from 'lucide-react';
 import { api, QueryRecord } from '../../api';
 import type { AdminTabContext } from './types';
+import { formatMs } from '../../format';
+import { btnDangerSm, btnSecondarySm, input, panel, table, tbody, td, th, thead } from '../ui';
 
 interface QueryLogTabProps extends AdminTabContext {
   queries: QueryRecord[];
@@ -45,7 +47,7 @@ export default function QueryLogTab({
             Query-Log durchsuchen
           </label>
           <Search
-            className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400"
+            className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted"
             aria-hidden="true"
           />
           <input
@@ -54,7 +56,7 @@ export default function QueryLogTab({
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
             placeholder="Domain, IP oder MAC suchen…"
-            className="w-full rounded-lg border border-slate-800 bg-slate-900 py-2 pl-9 pr-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+            className={`${input} w-full pl-9`}
           />
         </div>
         <label htmlFor="query-status-filter" className="sr-only">
@@ -64,7 +66,7 @@ export default function QueryLogTab({
           id="query-status-filter"
           value={statusFilter}
           onChange={(e) => onStatusFilterChange(e.target.value)}
-          className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-200 focus:border-emerald-500 focus:outline-none"
+          className={input}
         >
           <option value="all">Alle Status</option>
           <option value="blocked">Blockiert</option>
@@ -76,64 +78,62 @@ export default function QueryLogTab({
         </select>
       </div>
 
-      <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900/60">
-        <table className="w-full text-left text-sm">
-          <thead className="border-b border-slate-800 bg-slate-900 text-xs uppercase text-slate-400">
+      <div className={`${panel} overflow-x-auto`}>
+        <table className={table}>
+          <thead className={thead}>
             <tr>
-              <th className="px-4 py-3">Zeit</th>
-              <th className="px-4 py-3">Domain</th>
-              <th className="px-4 py-3">Typ</th>
-              <th className="px-4 py-3">Client (IP / MAC)</th>
-              <th className="px-4 py-3">Status</th>
-              <th className="px-4 py-3 text-right">Latenz</th>
-              <th className="px-4 py-3 text-right">Aktion</th>
+              <th className={th}>Zeit</th>
+              <th className={th}>Domain</th>
+              <th className={th}>Typ</th>
+              <th className={th}>Client (IP / MAC)</th>
+              <th className={th}>Status</th>
+              <th className={`${th} text-right`}>Latenz</th>
+              <th className={`${th} text-right`}>Aktion</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800/70">
+          <tbody className={tbody}>
             {queries.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-8 text-center text-slate-400">
+                <td colSpan={7} className="px-4 py-8 text-center text-muted">
                   Keine Einträge gefunden.
                 </td>
               </tr>
             ) : (
               queries.map((q, idx) => (
-                <tr key={`${q.timestamp}-${q.domain}-${idx}`} className="hover:bg-slate-800/40">
-                  <td className="whitespace-nowrap px-4 py-2.5 font-mono text-xs text-slate-400">
+                <tr key={`${q.timestamp}-${q.domain}-${idx}`} className="hover:bg-paper/60">
+                  <td className={`${td} whitespace-nowrap font-mono tabular-nums text-muted`}>
                     {new Date(q.timestamp).toLocaleTimeString('de-DE')}
                   </td>
-                  <td className="max-w-xs truncate px-4 py-2.5 font-mono text-xs text-slate-100">
-                    {q.domain}
-                  </td>
-                  <td className="px-4 py-2.5 font-mono text-xs text-slate-400">{q.query_type}</td>
-                  <td className="px-4 py-2.5 font-mono text-xs text-slate-300">
+                  <td className={`${td} max-w-xs truncate font-mono text-ink`}>{q.domain}</td>
+                  <td className={`${td} font-mono text-muted`}>{q.query_type}</td>
+                  <td className={`${td} font-mono text-ink`}>
                     <div>{q.client_ip}</div>
-                    {q.client_mac && (
-                      <div className="text-[11px] text-slate-400">{q.client_mac}</div>
-                    )}
+                    {q.client_mac && <div className="text-xs text-muted">{q.client_mac}</div>}
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td className={`${td} whitespace-nowrap`}>
                     <StatusBadge status={q.status} />
                   </td>
-                  <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono text-xs text-slate-300">
-                    {q.latency_ms.toFixed(2)} ms
+                  <td className={`${td} whitespace-nowrap text-right font-mono tabular-nums text-muted`}>
+                    {formatMs(q.latency_ms)}
                   </td>
-                  <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                  <td className={`${td} whitespace-nowrap text-right`}>
                     {q.status === 'blocked' ? (
                       <button
+                        type="button"
                         onClick={() => handleQuickRule(q.domain, 'allow')}
                         aria-label={`Erlauben: ${q.domain}`}
-                        className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
+                        className={btnSecondarySm}
                       >
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Erlauben
+                        Erlauben
                       </button>
                     ) : (
                       <button
+                        type="button"
                         onClick={() => handleQuickRule(q.domain, 'block')}
                         aria-label={`Blockieren: ${q.domain}`}
-                        className="inline-flex items-center gap-1 rounded-md bg-rose-500/15 px-2 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
+                        className={btnDangerSm}
                       >
-                        <Ban className="h-3.5 w-3.5" /> Blockieren
+                        Blockieren
                       </button>
                     )}
                   </td>
@@ -147,28 +147,34 @@ export default function QueryLogTab({
   );
 }
 
+const STATUS_DOT: Record<QueryRecord['status'], string> = {
+  blocked: 'bg-signal',
+  bypassed: 'bg-chart-3',
+  cached: 'bg-brand',
+  forwarded: 'bg-chart-1',
+  local: 'bg-chart-2',
+  error: 'bg-danger',
+};
+
+const STATUS_LABEL: Record<QueryRecord['status'], string> = {
+  blocked: 'Blockiert',
+  bypassed: 'Bypass',
+  cached: 'Cache-Hit',
+  forwarded: 'Upstream',
+  local: 'Lokal-DNS',
+  error: 'Fehler',
+};
+
+/** Dot in the series colour used by the dashboard chart + label. */
 function StatusBadge({ status }: { status: QueryRecord['status'] }) {
-  const styles: Record<QueryRecord['status'], string> = {
-    blocked: 'bg-rose-500/15 text-rose-300 ring-rose-500/30',
-    bypassed: 'bg-amber-500/15 text-amber-300 ring-amber-500/30',
-    cached: 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/30',
-    forwarded: 'bg-sky-500/15 text-sky-300 ring-sky-500/30',
-    local: 'bg-indigo-500/15 text-indigo-300 ring-indigo-500/30',
-    error: 'bg-amber-500/15 text-amber-300 ring-amber-500/30',
-  };
-  const labels: Record<QueryRecord['status'], string> = {
-    blocked: 'Blockiert',
-    bypassed: 'Bypass',
-    cached: 'Cache-Hit',
-    forwarded: 'Upstream',
-    local: 'Lokal-DNS',
-    error: 'Fehler',
-  };
   return (
     <span
-      className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ring-1 ${styles[status]}`}
+      className={`inline-flex items-center gap-1.5 text-sm ${
+        status === 'blocked' ? 'text-signal' : status === 'error' ? 'text-danger' : 'text-ink'
+      }`}
     >
-      {labels[status]}
+      <span aria-hidden="true" className={`inline-block h-2 w-2 rounded-full ${STATUS_DOT[status]}`} />
+      {STATUS_LABEL[status]}
     </span>
   );
 }

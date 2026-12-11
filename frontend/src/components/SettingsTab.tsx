@@ -47,7 +47,7 @@ export default function SettingsTab({ onSaved, onUnauthorized, showToast }: Sett
   }, [loadSettings]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {loadError ? (
         <ErrorBanner message={loadError} onRetry={() => void loadSettings()} />
       ) : (

@@ -1,9 +1,25 @@
 import React, { useState } from 'react';
-import { AlertCircle, Loader2, Network, Plus, Trash2 } from 'lucide-react';
+import { Loader2, Trash2 } from 'lucide-react';
 import { api, LocalDnsRecord, UnauthorizedError } from '../../api';
 import type { ShowToast } from '../admin/useToast';
 import { isLikelyIpv6, isValidIpv4 } from './settingsUtils';
 import { describeApiError } from '../../errors';
+import { formatCount } from '../../format';
+import {
+  btnIconDanger,
+  btnPrimary,
+  errorBox,
+  h2,
+  input,
+  label,
+  lead,
+  panel,
+  table,
+  tbody,
+  td,
+  th,
+  thead,
+} from '../ui';
 
 interface LocalDnsSectionProps {
   localRecords: LocalDnsRecord[];
@@ -99,28 +115,22 @@ export default function LocalDnsSection({
   };
 
   return (
-    <section className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/60">
-      <div className="p-5 sm:p-6">
-        <div className="flex items-start gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400 ring-1 ring-indigo-500/30">
-            <Network className="h-5 w-5" />
-          </div>
-          <div>
-            <h2 className="text-base font-semibold text-slate-100">
-              Lokale DNS-Einträge (LAN-Hostnames)
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Löst lokale Hostnamen direkt ohne Upstream-Anfrage auf interne IP-Adressen auf.
-            </p>
-          </div>
-        </div>
-
-        <form onSubmit={handleAddLocalDns} className="mt-5 space-y-3">
+    <section className={panel} aria-labelledby="local-dns-heading">
+      <div className="border-b border-line px-4 py-3">
+        <h2 id="local-dns-heading" className={h2}>
+          Lokale DNS-Einträge (LAN-Hostnames)
+        </h2>
+        <p className={lead}>
+          Löst lokale Hostnamen direkt ohne Upstream-Anfrage auf interne IP-Adressen auf.
+        </p>
+      </div>
+      <div className="px-4 py-4">
+        <form onSubmit={handleAddLocalDns} className="space-y-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
             <div className="sm:col-span-4">
               <label
                 htmlFor="local-dns-domain"
-                className="mb-1 block text-xs font-medium text-slate-400"
+                className={label}
               >
                 Domain
               </label>
@@ -133,14 +143,14 @@ export default function LocalDnsSection({
                   if (localDnsError) setLocalDnsError(null);
                 }}
                 placeholder="z. B. nas.home.arpa"
-                className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder:font-sans placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                className={`${input} w-full font-mono placeholder:font-sans`}
               />
             </div>
 
             <div className="sm:col-span-2">
               <label
                 htmlFor="local-dns-type"
-                className="mb-1 block text-xs font-medium text-slate-400"
+                className={label}
               >
                 Typ
               </label>
@@ -151,7 +161,7 @@ export default function LocalDnsSection({
                   setLocalType(e.target.value as 'A' | 'AAAA');
                   if (localDnsError) setLocalDnsError(null);
                 }}
-                className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-200 focus:border-emerald-500 focus:outline-none"
+                className={`${input} w-full`}
               >
                 <option value="A">A</option>
                 <option value="AAAA">AAAA</option>
@@ -161,7 +171,7 @@ export default function LocalDnsSection({
             <div className="sm:col-span-3">
               <label
                 htmlFor="local-dns-value"
-                className="mb-1 block text-xs font-medium text-slate-400"
+                className={label}
               >
                 IP-Adresse
               </label>
@@ -174,14 +184,14 @@ export default function LocalDnsSection({
                   if (localDnsError) setLocalDnsError(null);
                 }}
                 placeholder={localType === 'AAAA' ? 'z. B. fd00::10' : 'z. B. 192.168.1.10'}
-                className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder:font-sans placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                className={`${input} w-full font-mono placeholder:font-sans`}
               />
             </div>
 
             <div className="sm:col-span-1">
               <label
                 htmlFor="local-dns-ttl"
-                className="mb-1 block text-xs font-medium text-slate-400"
+                className={label}
               >
                 TTL
               </label>
@@ -195,7 +205,7 @@ export default function LocalDnsSection({
                   if (localDnsError) setLocalDnsError(null);
                 }}
                 placeholder="300"
-                className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-2 font-mono text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
+                className={`${input} w-full px-2.5 font-mono tabular-nums`}
               />
             </div>
 
@@ -203,85 +213,72 @@ export default function LocalDnsSection({
               <button
                 type="submit"
                 disabled={addingLocalDns}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                className={`${btnPrimary} w-full`}
               >
-                {addingLocalDns ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Plus className="h-4 w-4" />
-                )}
+                {addingLocalDns && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
                 Hinzufügen
               </button>
             </div>
           </div>
 
           {localDnsError && (
-            <div className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-              <AlertCircle className="h-4 w-4 shrink-0" />
+            <div role="alert" className={errorBox}>
               <span>{localDnsError}</span>
             </div>
           )}
         </form>
       </div>
 
-      <div className="overflow-x-auto border-t border-slate-800">
-        <table className="w-full text-left text-sm">
-          <thead className="border-b border-slate-800 bg-slate-900 text-xs uppercase text-slate-400">
+      <div className="overflow-x-auto border-t border-line">
+        <table className={table}>
+          <thead className={thead}>
             <tr>
-              <th className="px-4 py-3">Domain</th>
-              <th className="px-4 py-3">Typ</th>
-              <th className="px-4 py-3">IP-Adresse</th>
-              <th className="px-4 py-3">TTL</th>
-              <th className="px-4 py-3">Erstellt</th>
-              <th className="px-4 py-3 text-right">Entfernen</th>
+              <th className={th}>Domain</th>
+              <th className={th}>Typ</th>
+              <th className={th}>IP-Adresse</th>
+              <th className={th}>TTL</th>
+              <th className={th}>Erstellt</th>
+              <th className={`${th} text-right`}>Entfernen</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800/70">
+          <tbody className={tbody}>
             {loadingLocalDns ? (
               <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-slate-400">
+                <td colSpan={6} className="px-4 py-6 text-center text-muted">
                   Lade lokale DNS-Einträge…
                 </td>
               </tr>
             ) : localRecords.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
+                <td colSpan={6} className="px-4 py-8 text-center text-muted">
                   Noch keine lokalen DNS-Einträge konfiguriert.
                 </td>
               </tr>
             ) : (
               localRecords.map((record) => (
-                <tr key={record.id} className="hover:bg-slate-800/30">
-                  <td className="px-4 py-3 font-mono text-xs text-slate-100">{record.domain}</td>
-                  <td className="px-4 py-3">
-                    <span
-                      className={`inline-flex rounded-full px-2.5 py-0.5 font-mono text-xs font-medium ring-1 ${
-                        record.record_type === 'AAAA'
-                          ? 'bg-indigo-500/15 text-indigo-300 ring-indigo-500/30'
-                          : 'bg-sky-500/15 text-sky-300 ring-sky-500/30'
-                      }`}
-                    >
-                      {record.record_type}
-                    </span>
+                <tr key={record.id} className="hover:bg-paper/60">
+                  <td className={`${td} font-mono text-ink`}>{record.domain}</td>
+                  <td className={`${td} font-mono text-muted`}>{record.record_type}</td>
+                  <td className={`${td} font-mono text-ink`}>{record.value}</td>
+                  <td className={`${td} whitespace-nowrap font-mono tabular-nums text-muted`}>
+                    {formatCount(record.ttl)}&nbsp;s
                   </td>
-                  <td className="px-4 py-3 font-mono text-xs text-emerald-300">{record.value}</td>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-300">{record.ttl} s</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-400">
+                  <td className={`${td} whitespace-nowrap text-muted`}>
                     {new Date(record.created_at).toLocaleString('de-DE')}
                   </td>
-                  <td className="px-4 py-3 text-right">
+                  <td className={`${td} py-1.5 text-right`}>
                     <button
                       type="button"
                       onClick={() => void handleDeleteLocalDns(record)}
                       disabled={deletingLocalId === record.id}
                       title="Eintrag entfernen"
                       aria-label={`Lokalen Eintrag ${record.domain} entfernen`}
-                      className="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-rose-400 disabled:opacity-40"
+                      className={btnIconDanger}
                     >
                       {deletingLocalId === record.id ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                       ) : (
-                        <Trash2 className="h-4 w-4" />
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
                       )}
                     </button>
                   </td>
