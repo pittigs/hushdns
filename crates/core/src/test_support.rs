@@ -137,14 +137,11 @@ impl Drop for FakeUpstream {
 }
 
 fn response(req: &Message, code: ResponseCode, ip: Option<Ipv4Addr>, ttl: u32) -> Vec<u8> {
-    let mut resp = Message::new();
-    resp.set_id(req.id())
-        .set_message_type(MessageType::Response)
-        .set_op_code(req.op_code())
-        .set_recursion_desired(req.recursion_desired())
-        .set_recursion_available(true)
-        .set_response_code(code);
-    for q in req.queries() {
+    let mut resp = Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+    resp.metadata.recursion_desired = req.metadata.recursion_desired;
+    resp.metadata.recursion_available = true;
+    resp.metadata.response_code = code;
+    for q in &req.queries {
         resp.add_query(q.clone());
         if let Some(ip) = ip {
             resp.add_answer(Record::from_rdata(
@@ -158,12 +155,9 @@ fn response(req: &Message, code: ResponseCode, ip: Option<Ipv4Addr>, ttl: u32) -
 }
 
 pub(crate) fn query_packet(domain: &str, qtype: RecordType, id: u16) -> Vec<u8> {
-    let mut msg = Message::new();
-    msg.set_id(id)
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(true)
-        .add_query(Query::query(Name::from_ascii(domain).unwrap(), qtype));
+    let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
+    msg.metadata.recursion_desired = true;
+    msg.add_query(Query::query(Name::from_ascii(domain).unwrap(), qtype));
     msg.to_vec().unwrap()
 }
 
@@ -181,9 +175,7 @@ pub(crate) async fn udp_exchange(server: SocketAddr, packet: &[u8]) -> Message {
 
 /// First `A` answer of a reply, as a string.
 pub(crate) fn first_a(msg: &Message) -> Option<String> {
-    msg.answers()
-        .iter()
-        .find_map(|r| r.data().map(|d| d.to_string()))
+    msg.answers.first().map(|r| r.data.to_string())
 }
 
 /// Poll `cond` every 10 ms until it is true or `timeout` passes.

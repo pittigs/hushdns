@@ -204,16 +204,16 @@ fn with_ttl(packet: &[u8], ttl: u32) -> Option<Vec<u8>> {
         records
             .into_iter()
             .map(|mut r| {
-                r.set_ttl(ttl);
+                r.ttl = ttl;
                 r
             })
             .collect::<Vec<_>>()
     };
-    let answers = set(msg.take_answers());
-    let authority = set(msg.take_name_servers());
-    let additional = set(msg.take_additionals());
+    let answers = set(std::mem::take(&mut msg.answers));
+    let authority = set(std::mem::take(&mut msg.authorities));
+    let additional = set(std::mem::take(&mut msg.additionals));
     msg.insert_answers(answers);
-    msg.insert_name_servers(authority);
+    msg.insert_authorities(authority);
     msg.insert_additionals(additional);
     msg.to_vec().ok()
 }
@@ -326,15 +326,18 @@ mod tests {
         use hickory_proto::op::{MessageType, Query};
         use hickory_proto::rr::{Name, RData, Record, RecordType};
         let name = Name::from_ascii("stale.example.").unwrap();
-        let mut m = Message::new();
-        m.set_id(0x1111).set_message_type(MessageType::Response);
+        let mut m = Message::new(
+            0x1111,
+            MessageType::Response,
+            hickory_proto::op::OpCode::Query,
+        );
         m.add_query(Query::query(name.clone(), RecordType::A));
         m.add_answer(Record::from_rdata(
             name.clone(),
             ttl,
             RData::A(hickory_proto::rr::rdata::A([1, 2, 3, 4].into())),
         ));
-        m.add_name_server(Record::from_rdata(
+        m.add_authority(Record::from_rdata(
             name,
             ttl,
             RData::A(hickory_proto::rr::rdata::A([5, 6, 7, 8].into())),
@@ -353,10 +356,10 @@ mod tests {
             panic!("expected stale hit");
         };
         let msg = Message::from_vec(&pkt).unwrap();
-        assert_eq!(msg.id(), 0xABCD);
-        assert_eq!(msg.answers()[0].ttl(), STALE_ANSWER_TTL_SECS);
-        assert_eq!(msg.name_servers()[0].ttl(), STALE_ANSWER_TTL_SECS);
-        assert_eq!(msg.answers()[0].data().unwrap().to_string(), "1.2.3.4");
+        assert_eq!(msg.metadata.id, 0xABCD);
+        assert_eq!(msg.answers[0].ttl, STALE_ANSWER_TTL_SECS);
+        assert_eq!(msg.authorities[0].ttl, STALE_ANSWER_TTL_SECS);
+        assert_eq!(msg.answers[0].data.to_string(), "1.2.3.4");
         // Fresh-only APIs still treat it as a miss.
         assert!(c.lookup("k", 0).await.is_none());
         assert!(c.get("k", 0).await.is_none());

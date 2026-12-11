@@ -407,9 +407,9 @@ impl UpstreamResolver {
 /// authoritative outcome (NOERROR/NXDOMAIN), not a server-side failure.
 fn is_valid_reply(resp: &[u8]) -> bool {
     Message::from_vec(resp).is_ok_and(|m| {
-        m.message_type() == MessageType::Response
+        m.metadata.message_type == MessageType::Response
             && matches!(
-                m.response_code(),
+                m.metadata.response_code,
                 ResponseCode::NoError | ResponseCode::NXDomain
             )
     })
@@ -491,12 +491,11 @@ pub async fn test_upstream(upstream_url: &str) -> Result<(f64, Vec<String>)> {
         .subsec_nanos()
         & 0xffff) as u16;
 
-    let mut msg = Message::new();
-    msg.set_id(tx_id)
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(true)
-        .add_query(Query::query(qname, RecordType::A));
+    let mut msg = Message::new(tx_id, MessageType::Query, OpCode::Query);
+
+    msg.metadata.recursion_desired = true;
+
+    msg.add_query(Query::query(qname, RecordType::A));
 
     let query_bytes = msg.to_vec().context("Failed to serialize DNS test query")?;
 
@@ -505,17 +504,17 @@ pub async fn test_upstream(upstream_url: &str) -> Result<(f64, Vec<String>)> {
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     let resp = Message::from_vec(&resp_bytes).context("Failed to parse DNS test response")?;
-    if resp.response_code() != ResponseCode::NoError {
+    if resp.metadata.response_code != ResponseCode::NoError {
         return Err(anyhow!(
             "Upstream returned DNS response code {}",
-            resp.response_code()
+            resp.metadata.response_code
         ));
     }
 
     let answers: Vec<String> = resp
-        .answers()
+        .answers
         .iter()
-        .filter_map(|record| record.data().map(|rdata| rdata.to_string()))
+        .map(|record| record.data.to_string())
         .collect();
 
     Ok((latency_ms, answers))
@@ -558,14 +557,12 @@ mod tests {
             let mut buf = [0u8; 512];
             if let Ok((len, peer)) = socket.recv_from(&mut buf).await {
                 let req = Message::from_vec(&buf[..len]).unwrap();
-                let mut resp = Message::new();
-                resp.set_id(req.id())
-                    .set_message_type(MessageType::Response)
-                    .set_op_code(req.op_code())
-                    .set_recursion_desired(req.recursion_desired())
-                    .set_recursion_available(true)
-                    .set_response_code(ResponseCode::NoError);
-                for q in req.queries() {
+                let mut resp =
+                    Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.metadata.response_code = ResponseCode::NoError;
+                for q in &req.queries {
                     resp.add_query(q.clone());
                     resp.add_answer(Record::from_rdata(
                         q.name().clone(),
@@ -594,7 +591,7 @@ mod tests {
     }
 
     fn rcode(bytes: &[u8]) -> ResponseCode {
-        Message::from_vec(bytes).unwrap().response_code()
+        Message::from_vec(bytes).unwrap().metadata.response_code
     }
 
     #[tokio::test]
@@ -700,8 +697,8 @@ mod tests {
             .await
             .unwrap();
         let msg = Message::from_vec(&resp).unwrap();
-        assert_eq!(msg.id(), 0x4242);
-        assert_eq!(msg.answers()[0].data().unwrap().to_string(), "9.9.9.9");
+        assert_eq!(msg.metadata.id, 0x4242);
+        assert_eq!(msg.answers[0].data.to_string(), "9.9.9.9");
     }
 
     /// Minimal HTTP/1.1 DoH responder that counts accepted TCP connections.
@@ -746,10 +743,12 @@ mod tests {
                         let req =
                             Message::from_vec(&buf[header_end..header_end + body_len]).unwrap();
                         buf.drain(..header_end + body_len);
-                        let mut resp = Message::new();
-                        resp.set_id(req.id())
-                            .set_message_type(MessageType::Response)
-                            .set_response_code(ResponseCode::NoError);
+                        let mut resp = Message::new(
+                            req.metadata.id,
+                            MessageType::Response,
+                            hickory_proto::op::OpCode::Query,
+                        );
+                        resp.metadata.response_code = ResponseCode::NoError;
                         let body = resp.to_vec().unwrap();
                         let head = format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: {}\r\n\r\n",
@@ -781,7 +780,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let pkt = query_packet("warm.example.", RecordType::A, 2);
         let resp = r.query_doh(&url, &pkt).await.unwrap();
-        assert_eq!(Message::from_vec(&resp).unwrap().id(), 2);
+        assert_eq!(Message::from_vec(&resp).unwrap().metadata.id, 2);
         assert_eq!(
             conns.load(Ordering::SeqCst),
             1,

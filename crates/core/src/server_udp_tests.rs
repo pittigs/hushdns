@@ -87,8 +87,8 @@ async fn udp_local_dns_answer() {
     let ts = TestServer::start(&[&up]).await;
 
     let resp = ts.query("nas.home.", 0x0101).await;
-    assert_eq!(resp.id(), 0x0101);
-    assert_eq!(resp.response_code(), ResponseCode::NoError);
+    assert_eq!(resp.metadata.id, 0x0101);
+    assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
     assert_eq!(first_a(&resp).as_deref(), Some("192.168.1.50"));
     assert_eq!(up.queries(), 0, "local answers never reach upstream");
 }
@@ -100,8 +100,8 @@ async fn udp_blocked_answer_is_null_ip_without_upstream() {
     ts.filter.add_blocked("ads.example.com");
 
     let resp = ts.query("tracker.ads.example.com.", 0x0202).await;
-    assert_eq!(resp.id(), 0x0202);
-    assert_eq!(resp.response_code(), ResponseCode::NoError);
+    assert_eq!(resp.metadata.id, 0x0202);
+    assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
     assert_eq!(first_a(&resp).as_deref(), Some("0.0.0.0"));
     assert_eq!(up.queries(), 0);
 
@@ -111,7 +111,7 @@ async fn udp_blocked_answer_is_null_ip_without_upstream() {
         &query_packet("ads.example.com.", RecordType::TXT, 7),
     )
     .await;
-    assert_eq!(txt.response_code(), ResponseCode::NXDomain);
+    assert_eq!(txt.metadata.response_code, ResponseCode::NXDomain);
 }
 
 #[tokio::test]
@@ -120,13 +120,16 @@ async fn udp_upstream_answer_then_cache_hit() {
     let ts = TestServer::start(&[&up]).await;
 
     let first = ts.query("example.org.", 0x1111).await;
-    assert_eq!(first.id(), 0x1111);
+    assert_eq!(first.metadata.id, 0x1111);
     assert_eq!(first_a(&first).as_deref(), Some("93.184.216.34"));
     assert_eq!(up.queries(), 1);
     assert_eq!(ts.server.cache().entry_count().await, 1);
 
     let second = ts.query("EXAMPLE.org.", 0x2222).await;
-    assert_eq!(second.id(), 0x2222, "cached reply carries the new ID");
+    assert_eq!(
+        second.metadata.id, 0x2222,
+        "cached reply carries the new ID"
+    );
     assert_eq!(first_a(&second).as_deref(), Some("93.184.216.34"));
     assert_eq!(up.queries(), 1, "second query must be served from cache");
 }
@@ -161,8 +164,8 @@ async fn udp_upstream_failure_returns_servfail() {
     let ts = TestServer::start(&[&up]).await;
 
     let resp = ts.query("down.example.", 9).await;
-    assert_eq!(resp.id(), 9);
-    assert_eq!(resp.response_code(), ResponseCode::ServFail);
+    assert_eq!(resp.metadata.id, 9);
+    assert_eq!(resp.metadata.response_code, ResponseCode::ServFail);
 }
 
 #[tokio::test]
@@ -352,10 +355,10 @@ async fn serve_stale_answers_immediately_and_survives_upstream_outage() {
         t0.elapsed() < Duration::from_millis(250),
         "stale answer must not wait for the (300ms) upstream timeout"
     );
-    assert_eq!(resp.id(), 2);
-    assert_eq!(resp.response_code(), ResponseCode::NoError);
+    assert_eq!(resp.metadata.id, 2);
+    assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
     assert_eq!(first_a(&resp).as_deref(), Some("1.1.1.1"));
-    assert_eq!(resp.answers()[0].ttl(), 30, "RFC 8767 stale TTL");
+    assert_eq!(resp.answers[0].ttl, 30, "RFC 8767 stale TTL");
 
     // The background refresh hits the dead upstream and fails...
     assert!(wait_until(Duration::from_secs(2), || up.queries() == 2).await);
@@ -386,7 +389,7 @@ async fn serve_stale_refreshes_entry_in_background() {
 
     let fresh = ts.query("moved.example.", 3).await;
     assert_eq!(first_a(&fresh).as_deref(), Some("2.2.2.2"));
-    assert_eq!(fresh.answers()[0].ttl(), 60);
+    assert_eq!(fresh.answers[0].ttl, 60);
     assert_eq!(up.queries(), 2);
     assert_eq!(ts.server.metrics().stale_served, 1);
 }
@@ -402,7 +405,7 @@ async fn serve_stale_disabled_goes_to_upstream() {
     up.set_behavior(Behavior::Silent);
 
     let resp = ts.query("nostale.example.", 2).await;
-    assert_eq!(resp.response_code(), ResponseCode::ServFail);
+    assert_eq!(resp.metadata.response_code, ResponseCode::ServFail);
     assert_eq!(ts.server.metrics().stale_served, 0);
 }
 
@@ -420,7 +423,7 @@ async fn nxdomain_on_refresh_drops_stale_entry() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let resp = ts.query("gone.example.", 3).await;
-    assert_eq!(resp.response_code(), ResponseCode::NXDomain);
+    assert_eq!(resp.metadata.response_code, ResponseCode::NXDomain);
     assert_eq!(up.queries(), 3);
 }
 
