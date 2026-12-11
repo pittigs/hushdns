@@ -195,6 +195,60 @@ impl UpstreamResolver {
         Err(last_err)
     }
 
+    /// Race mode: send the query to the first two upstreams in parallel and
+    /// return the first *valid* reply (NOERROR or NXDOMAIN). A SERVFAIL/REFUSED
+    /// or transport error from one racer just waits for the other. If neither
+    /// yields a valid reply, the remaining upstreams are tried in order; as a
+    /// last resort an invalid reply (e.g. SERVFAIL) is returned, else the error.
+    /// With fewer than two upstreams this is the same as [`resolve`](Self::resolve).
+    ///
+    /// Trades upstream load (2x queries per cache miss) for tail latency.
+    pub async fn resolve_racing(&self, query_packet: &[u8]) -> Result<(Vec<u8>, String)> {
+        let [first, second, rest @ ..] = self.upstreams.as_slice() else {
+            return self.resolve(query_packet).await;
+        };
+
+        let mut fallback: Option<(Vec<u8>, String)> = None;
+        let mut last_err = anyhow!("No upstreams configured");
+        let mut consider = |res: Result<Vec<u8>>, upstream: &UpstreamProtocol| match res {
+            Ok(resp) if is_valid_reply(&resp) => Some((resp, upstream.display_name())),
+            Ok(resp) => {
+                fallback.get_or_insert((resp, upstream.display_name()));
+                None
+            }
+            Err(err) => {
+                warn!("Upstream {} failed: {}", upstream.display_name(), err);
+                last_err = err;
+                None
+            }
+        };
+
+        let fut_a = self.query_one(first, query_packet);
+        let fut_b = self.query_one(second, query_packet);
+        tokio::pin!(fut_a, fut_b);
+        let (mut a_done, mut b_done) = (false, false);
+        while !(a_done && b_done) {
+            // Dropping the losing future cancels it (its UDP socket / HTTP
+            // request is released); a late reply is simply discarded.
+            let winner = tokio::select! {
+                res = &mut fut_a, if !a_done => { a_done = true; consider(res, first) }
+                res = &mut fut_b, if !b_done => { b_done = true; consider(res, second) }
+            };
+            if let Some(answer) = winner {
+                return Ok(answer);
+            }
+        }
+
+        for upstream in rest {
+            let res = self.query_one(upstream, query_packet).await;
+            if let Some(answer) = consider(res, upstream) {
+                return Ok(answer);
+            }
+        }
+
+        fallback.ok_or(last_err)
+    }
+
     async fn query_one(&self, upstream: &UpstreamProtocol, query_packet: &[u8]) -> Result<Vec<u8>> {
         match upstream {
             UpstreamProtocol::DoH { url } => self.query_doh(url, query_packet).await,
@@ -349,6 +403,18 @@ impl UpstreamResolver {
 /// HTTP client for DoH, tuned so that one warm connection per upstream is
 /// reused across queries instead of paying TCP + TLS (+ ALPN/h2 setup), i.e.
 /// 2-3 extra RTTs, again after quiet periods.
+/// A reply worth returning in race mode: a parseable response that is an
+/// authoritative outcome (NOERROR/NXDOMAIN), not a server-side failure.
+fn is_valid_reply(resp: &[u8]) -> bool {
+    Message::from_vec(resp).is_ok_and(|m| {
+        m.message_type() == MessageType::Response
+            && matches!(
+                m.response_code(),
+                ResponseCode::NoError | ResponseCode::NXDomain
+            )
+    })
+}
+
 fn build_doh_client(dns_sb_addrs: &[SocketAddr]) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .use_rustls_tls()
@@ -721,5 +787,131 @@ mod tests {
             1,
             "TCP connection must be reused"
         );
+    }
+
+    #[tokio::test]
+    async fn race_fast_second_upstream_beats_slow_first() {
+        let slow = FakeUpstream::start(Behavior::answer_after(
+            [1, 1, 1, 1],
+            60,
+            Duration::from_millis(400),
+        ))
+        .await;
+        let fast = FakeUpstream::start(Behavior::answer([2, 2, 2, 2], 60)).await;
+        let r = resolver_for(&[&slow, &fast]).with_udp_timeout(Duration::from_secs(2));
+
+        let t0 = Instant::now();
+        let (_, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, fast.url());
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!((slow.queries(), fast.queries()), (1, 1), "both raced");
+
+        // Sequential mode for comparison waits for the slow first upstream.
+        let (_, name) = r
+            .resolve(&query_packet("race.example.", RecordType::A, 2))
+            .await
+            .unwrap();
+        assert_eq!(name, slow.url());
+    }
+
+    #[tokio::test]
+    async fn race_fast_first_upstream_wins() {
+        let fast = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 60)).await;
+        let slow = FakeUpstream::start(Behavior::answer_after(
+            [2, 2, 2, 2],
+            60,
+            Duration::from_millis(300),
+        ))
+        .await;
+        let r = resolver_for(&[&fast, &slow]);
+        let (_, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, fast.url());
+    }
+
+    #[tokio::test]
+    async fn race_ignores_fast_servfail_and_waits_for_valid_answer() {
+        let broken = FakeUpstream::start(Behavior::Rcode(ResponseCode::ServFail)).await;
+        let slow = FakeUpstream::start(Behavior::answer_after(
+            [2, 2, 2, 2],
+            60,
+            Duration::from_millis(100),
+        ))
+        .await;
+        let r = resolver_for(&[&broken, &slow]);
+        let (resp, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, slow.url());
+        assert_eq!(rcode(&resp), ResponseCode::NoError);
+    }
+
+    #[tokio::test]
+    async fn race_nxdomain_counts_as_valid() {
+        let nx = FakeUpstream::start(Behavior::Rcode(ResponseCode::NXDomain)).await;
+        let slow = FakeUpstream::start(Behavior::answer_after(
+            [2, 2, 2, 2],
+            60,
+            Duration::from_millis(150),
+        ))
+        .await;
+        let r = resolver_for(&[&nx, &slow]);
+        let (resp, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, nx.url());
+        assert_eq!(rcode(&resp), ResponseCode::NXDomain);
+    }
+
+    #[tokio::test]
+    async fn race_falls_back_to_remaining_upstreams_then_to_invalid_reply() {
+        let dead = FakeUpstream::start(Behavior::Silent).await;
+        let sf = FakeUpstream::start(Behavior::Rcode(ResponseCode::ServFail)).await;
+        let third = FakeUpstream::start(Behavior::answer([3, 3, 3, 3], 60)).await;
+        let r = resolver_for(&[&dead, &sf, &third]);
+        let (_, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, third.url());
+
+        // Only SERVFAIL available: it is returned rather than an error.
+        let r = resolver_for(&[&dead, &sf]);
+        let (resp, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 2))
+            .await
+            .unwrap();
+        assert_eq!(name, sf.url());
+        assert_eq!(rcode(&resp), ResponseCode::ServFail);
+
+        // Nothing answers at all: error.
+        let dead2 = FakeUpstream::start(Behavior::Silent).await;
+        let r = resolver_for(&[&dead, &dead2]);
+        assert!(r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 3))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn race_with_single_upstream_behaves_like_resolve() {
+        let only = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 60)).await;
+        let r = resolver_for(&[&only]);
+        let (_, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, only.url());
     }
 }

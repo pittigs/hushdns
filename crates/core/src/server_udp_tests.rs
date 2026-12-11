@@ -423,3 +423,37 @@ async fn nxdomain_on_refresh_drops_stale_entry() {
     assert_eq!(resp.response_code(), ResponseCode::NXDomain);
     assert_eq!(up.queries(), 3);
 }
+
+#[tokio::test]
+async fn race_mode_uses_fastest_upstream_and_is_off_by_default() {
+    let slow = FakeUpstream::start(Behavior::answer_after(
+        [1, 1, 1, 1],
+        60,
+        Duration::from_millis(250),
+    ))
+    .await;
+    let fast = FakeUpstream::start(Behavior::answer([2, 2, 2, 2], 60)).await;
+    let ts = TestServer::start(&[&slow, &fast]).await;
+    assert!(!ts.server.race_upstreams_enabled());
+
+    // Default: sequential, the slow first upstream answers.
+    let resp = ts.query("seq.example.", 1).await;
+    assert_eq!(first_a(&resp).as_deref(), Some("1.1.1.1"));
+    assert_eq!(fast.queries(), 0);
+
+    ts.server.set_race_upstreams(true);
+    let t0 = std::time::Instant::now();
+    let resp = ts.query("race.example.", 2).await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert_eq!(first_a(&resp).as_deref(), Some("2.2.2.2"));
+    assert_eq!((slow.queries(), fast.queries()), (2, 1));
+
+    // The winning answer is cached like any other.
+    let cached = ts.query("race.example.", 3).await;
+    assert_eq!(first_a(&cached).as_deref(), Some("2.2.2.2"));
+    assert_eq!((slow.queries(), fast.queries()), (2, 1));
+}

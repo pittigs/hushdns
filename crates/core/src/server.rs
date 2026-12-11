@@ -70,6 +70,7 @@ struct Tuning {
     prefetch_enabled: AtomicBool,
     prefetch_min_hits: AtomicU32,
     prefetch_window_percent: AtomicU32,
+    race_upstreams: AtomicBool,
 }
 
 impl Default for Tuning {
@@ -78,6 +79,7 @@ impl Default for Tuning {
             prefetch_enabled: AtomicBool::new(true),
             prefetch_min_hits: AtomicU32::new(DEFAULT_PREFETCH_MIN_HITS),
             prefetch_window_percent: AtomicU32::new(DEFAULT_PREFETCH_WINDOW_PERCENT),
+            race_upstreams: AtomicBool::new(false),
         }
     }
 }
@@ -102,9 +104,14 @@ async fn forward_and_cache(
     metrics: &MetricsCounters,
     key: String,
     packet: &[u8],
+    race: bool,
 ) -> Result<(Vec<u8>, String)> {
     let upstream_start = Instant::now();
-    let (resp_bytes, upstream_name) = upstream.resolve(packet).await?;
+    let (resp_bytes, upstream_name) = if race {
+        upstream.resolve_racing(packet).await?
+    } else {
+        upstream.resolve(packet).await?
+    };
     metrics.record_upstream_latency(upstream_start.elapsed());
 
     // Extract minimum TTL from answer records for caching
@@ -194,6 +201,18 @@ impl DnsServer {
         self.cache.set_stale_window(window);
     }
 
+    /// Race mode (default off): send each cache miss to the first two
+    /// upstreams in parallel and use the first valid answer. Lowers tail
+    /// latency at the cost of doubling upstream queries. See
+    /// [`UpstreamResolver::resolve_racing`].
+    pub fn set_race_upstreams(&self, enabled: bool) {
+        self.tuning.race_upstreams.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn race_upstreams_enabled(&self) -> bool {
+        self.tuning.race_upstreams.load(Ordering::Relaxed)
+    }
+
     /// Start a background upstream refresh for `key` unless one is already in
     /// flight. Returns whether a refresh was started.
     fn spawn_refresh(&self, key: &str, packet: &[u8]) -> bool {
@@ -208,9 +227,11 @@ impl DnsServer {
         let cache = self.cache.clone();
         let metrics = self.metrics.clone();
         let packet = packet.to_vec();
+        let race = self.race_upstreams_enabled();
         tokio::spawn(async move {
             let key = guard.key.clone();
-            if let Err(e) = forward_and_cache(&upstream, &cache, &metrics, key, &packet).await {
+            if let Err(e) = forward_and_cache(&upstream, &cache, &metrics, key, &packet, race).await
+            {
                 debug!("Background refresh of {} failed: {}", guard.key, e);
             }
             drop(guard);
@@ -457,7 +478,17 @@ impl DnsServer {
 
         // 3. Forward to Upstream (DoH / DoQ / UDP)
         let upstream = self.upstream.load_full();
-        match forward_and_cache(&upstream, &self.cache, &self.metrics, cache_key, packet).await {
+        let race = self.race_upstreams_enabled();
+        match forward_and_cache(
+            &upstream,
+            &self.cache,
+            &self.metrics,
+            cache_key,
+            packet,
+            race,
+        )
+        .await
+        {
             Ok((resp_bytes, upstream_name)) => {
                 let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
