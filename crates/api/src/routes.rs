@@ -1,8 +1,10 @@
 use crate::auth::{
     build_session_cookie, extract_session_token, generate_session_token, hash_password,
-    verify_password, LoginThrottle, SetupToken,
+    verify_password, LoginThrottle, RateLimiter, SetupToken,
 };
 use crate::db::{BlocklistRecord, BypassRequest, CustomRule, Database, StatsSnapshot, StoredQuery};
+use crate::error::{is_constraint_violation, AppError};
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
@@ -21,14 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use tracing::{error, info, warn};
-
-/// Map an internal failure to HTTP 500 while logging the cause, so database and
-/// filesystem errors are no longer silently discarded.
-fn internal<E: std::fmt::Display>(err: E) -> StatusCode {
-    error!("internal error: {err}");
-    StatusCode::INTERNAL_SERVER_ERROR
-}
+use tracing::{info, warn};
 
 #[derive(RustEmbed)]
 #[folder = "../../frontend/dist"]
@@ -43,6 +38,11 @@ pub struct AppState {
     pub arp: Arc<ArpTable>,
     pub local_dns: Arc<LocalDnsStore>,
     pub login_throttle: Arc<LoginThrottle>,
+    /// Per-IP request rate limit for the public bypass-request endpoint.
+    pub bypass_request_limiter: Arc<RateLimiter>,
+    /// Honour X-Forwarded-For / X-Real-IP from a loopback peer
+    /// (`--trust-proxy-headers` / `DNS_TRUST_PROXY_HEADERS`). Default false.
+    pub trust_proxy_headers: bool,
     /// One-time first-run setup token; `None` inside once a password exists.
     pub setup_token: Arc<SetupToken>,
 }
@@ -70,6 +70,15 @@ struct AuthStatusResponse {
 struct AuthPasswordPayload {
     password: String,
 }
+
+#[derive(Deserialize)]
+struct ChangePasswordPayload {
+    current_password: String,
+    new_password: String,
+}
+
+/// Minimum admin password length (setup and change).
+const MIN_PASSWORD_LEN: usize = 6;
 
 #[derive(Deserialize)]
 struct AuthSetupPayload {
@@ -129,11 +138,6 @@ struct QueryParams {
     limit: Option<usize>,
     search: Option<String>,
     status: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct WsQueryParams {
-    token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +212,7 @@ struct TestUpstreamResponse {
 // user's browser.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/api/health", get(health))
         // Auth routes
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/setup", post(auth_setup))
@@ -254,6 +259,7 @@ pub fn build_router(state: AppState) -> Router {
             get(admin_get_upstreams).post(admin_set_upstreams),
         )
         .route("/api/admin/upstreams/test", post(admin_test_upstream))
+        .route("/api/admin/password", post(admin_change_password))
         .route("/api/ws", get(ws_handler))
         .fallback(static_handler)
         .with_state(state)
@@ -263,14 +269,23 @@ pub fn build_router(state: AppState) -> Router {
 pub async fn reload_all_filters(db: &Database, filter: &FilterEngine) -> anyhow::Result<usize> {
     filter.clear_all();
 
-    let lists = db.list_blocklists()?;
+    let lists = db.call(|db| db.list_blocklists()).await?;
     let mut total_loaded = 0usize;
 
     for list in lists.into_iter().filter(|l| l.enabled) {
         match filter.load_from_url(&list.url).await {
             Ok(count) => {
                 total_loaded += count;
-                let _ = db.update_blocklist_count(list.id, count);
+                let id = list.id;
+                if let Err(e) = db
+                    .call(move |db| db.update_blocklist_count(id, count))
+                    .await
+                {
+                    warn!(
+                        "Failed to store rule count for blocklist '{}': {e:#}",
+                        list.name
+                    );
+                }
             }
             Err(e) => {
                 warn!("Failed to refresh blocklist '{}': {}", list.name, e);
@@ -279,7 +294,7 @@ pub async fn reload_all_filters(db: &Database, filter: &FilterEngine) -> anyhow:
     }
 
     // Apply user custom rules on top
-    for rule in db.list_rules()? {
+    for rule in db.call(|db| db.list_rules()).await? {
         if rule.rule_type == "allow" {
             filter.add_allowed(&rule.domain);
         } else {
@@ -309,18 +324,31 @@ pub fn sync_local_dns(db: &Database, local_dns: &LocalDnsStore) -> anyhow::Resul
     Ok(())
 }
 
-fn ensure_admin(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
+async fn ensure_admin(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
     let token = extract_session_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let valid = state.db.validate_session(&token).map_err(internal)?;
+    let valid = state.db.call(move |db| db.validate_session(&token)).await?;
     if valid {
         Ok(())
     } else {
-        Err(StatusCode::UNAUTHORIZED)
+        Err(StatusCode::UNAUTHORIZED.into())
     }
 }
 
-fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
-    if peer.ip().is_loopback() {
+/// Trim an optional user string; `None` if absent or blank.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Client IP used for throttling, rate limits and bypass matching.
+///
+/// `X-Forwarded-For` / `X-Real-IP` are honoured only when the operator
+/// enabled `--trust-proxy-headers` AND the TCP peer is loopback (a local
+/// reverse proxy). Otherwise any local process could spoof its address and
+/// sidestep the login throttle and per-IP limits.
+fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr, trust_proxy_headers: bool) -> String {
+    if trust_proxy_headers && peer.ip().is_loopback() {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(first) = xff.split(',').next() {
                 if let Ok(ip) = first.trim().parse::<IpAddr>() {
@@ -337,21 +365,108 @@ fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
     peer.ip().to_string()
 }
 
+// --- Health ---
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    db: &'static str,
+}
+
+/// Health response: 200 `{"status":"ok","db":"ok"}` or
+/// 503 `{"status":"degraded","db":"error"}`.
+fn health_response(db_ok: bool) -> Response {
+    if db_ok {
+        Json(HealthResponse {
+            status: "ok",
+            db: "ok",
+        })
+        .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse {
+                status: "degraded",
+                db: "error",
+            }),
+        )
+            .into_response()
+    }
+}
+
+/// Public liveness/readiness probe for Docker and systemd.
+async fn health(State(state): State<AppState>) -> Response {
+    let check = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        state.db.call(|db| db.ping()),
+    )
+    .await;
+    let db_ok = match check {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            warn!("Health check: database error: {e:#}");
+            false
+        }
+        Err(_) => {
+            warn!("Health check: database did not answer within 2 s");
+            false
+        }
+    };
+    health_response(db_ok)
+}
+
 // --- Auth Handlers ---
+
+/// Session lifetime for admin logins.
+const SESSION_TTL_HOURS: i64 = 168;
+
+/// Verify a password against its PBKDF2 hash on the blocking pool (the
+/// derivation is deliberately slow and would stall a runtime thread).
+async fn check_password(password: String, stored: String) -> Result<bool, AppError> {
+    Ok(tokio::task::spawn_blocking(move || verify_password(&password, &stored)).await?)
+}
+
+/// Create a fresh admin session and answer `{ok, message}` with its cookie.
+async fn new_session_response(state: &AppState, message: &str) -> Result<Response, AppError> {
+    let token = generate_session_token()?;
+    let new_token = token.clone();
+    state
+        .db
+        .call(move |db| db.create_session(&new_token, SESSION_TTL_HOURS))
+        .await?;
+
+    let cookie = build_session_cookie(&token, SESSION_TTL_HOURS * 3600);
+    let mut resp = Json(ActionResult {
+        ok: true,
+        message: message.to_string(),
+    })
+    .into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
 
 async fn auth_status(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<AuthStatusResponse>, StatusCode> {
+) -> Result<Json<AuthStatusResponse>, AppError> {
     let configured = state
         .db
-        .get_setting("admin_password_hash")
-        .map_err(internal)?
+        .call(|db| db.get_setting("admin_password_hash"))
+        .await?
         .is_some();
 
     let authenticated = if configured {
         if let Some(token) = extract_session_token(&headers) {
-            state.db.validate_session(&token).unwrap_or(false)
+            state
+                .db
+                .call(move |db| db.validate_session(&token))
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("Session lookup failed in auth status: {e:#}");
+                    false
+                })
         } else {
             false
         }
@@ -370,52 +485,41 @@ async fn auth_setup(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<AuthSetupPayload>,
-) -> Result<Response, StatusCode> {
-    let throttle_key = extract_client_ip(&headers, peer);
+) -> Result<Response, AppError> {
+    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
     let now = std::time::Instant::now();
     if !state.login_throttle.is_allowed(&throttle_key, now) {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     let existing = state
         .db
-        .get_setting("admin_password_hash")
-        .map_err(internal)?;
+        .call(|db| db.get_setting("admin_password_hash"))
+        .await?;
     if existing.is_some() {
-        return Err(StatusCode::CONFLICT);
+        return Err(StatusCode::CONFLICT.into());
     }
     // First-run takeover protection: only someone who can read the server log
     // (and therefore the one-time token) may set the initial admin password.
     if !state.setup_token.verify(&payload.setup_token) {
         state.login_throttle.record_failure(&throttle_key, now);
         warn!("Rejected admin setup from {throttle_key}: missing or invalid setup token");
-        return Err(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN.into());
     }
-    if payload.password.len() < 6 {
-        return Err(StatusCode::BAD_REQUEST);
+    if payload.password.len() < MIN_PASSWORD_LEN {
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
-    let hash = hash_password(&payload.password).map_err(internal)?;
+    let password = payload.password;
+    let hash = tokio::task::spawn_blocking(move || hash_password(&password)).await??;
     state
         .db
-        .set_setting("admin_password_hash", &hash)
-        .map_err(internal)?;
+        .call(move |db| db.set_setting("admin_password_hash", &hash))
+        .await?;
     state.setup_token.consume();
     state.login_throttle.reset(&throttle_key);
 
-    let token = generate_session_token().map_err(internal)?;
-    state.db.create_session(&token, 168).map_err(internal)?;
-
-    let cookie = build_session_cookie(&token, 168 * 3600);
-    let mut resp = Json(ActionResult {
-        ok: true,
-        message: "Admin-Passwort eingerichtet".to_string(),
-    })
-    .into_response();
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, val);
-    }
-    Ok(resp)
+    new_session_response(&state, "Admin-Passwort eingerichtet").await
 }
 
 async fn auth_login(
@@ -423,44 +527,36 @@ async fn auth_login(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<AuthPasswordPayload>,
-) -> Result<Response, StatusCode> {
-    let throttle_key = extract_client_ip(&headers, peer);
+) -> Result<Response, AppError> {
+    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
     let now = std::time::Instant::now();
     if !state.login_throttle.is_allowed(&throttle_key, now) {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     let stored = state
         .db
-        .get_setting("admin_password_hash")
-        .map_err(internal)?
+        .call(|db| db.get_setting("admin_password_hash"))
+        .await?
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
-    if !verify_password(&payload.password, &stored) {
+    if !check_password(payload.password, stored).await? {
         state.login_throttle.record_failure(&throttle_key, now);
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     state.login_throttle.reset(&throttle_key);
 
-    let _ = state.db.prune_expired_sessions();
-    let token = generate_session_token().map_err(internal)?;
-    state.db.create_session(&token, 168).map_err(internal)?;
-
-    let cookie = build_session_cookie(&token, 168 * 3600);
-    let mut resp = Json(ActionResult {
-        ok: true,
-        message: "Erfolgreich angemeldet".to_string(),
-    })
-    .into_response();
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, val);
+    if let Err(e) = state.db.call(|db| db.prune_expired_sessions()).await {
+        warn!("Failed to prune expired sessions: {e:#}");
     }
-    Ok(resp)
+    new_session_response(&state, "Erfolgreich angemeldet").await
 }
 
 async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(token) = extract_session_token(&headers) {
-        let _ = state.db.delete_session(&token);
+        if let Err(e) = state.db.call(move |db| db.delete_session(&token)).await {
+            warn!("Failed to delete session on logout: {e:#}");
+        }
     }
     let cookie = build_session_cookie("", 0);
     let mut resp = Json(ActionResult {
@@ -472,6 +568,50 @@ async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Respo
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
     resp
+}
+
+/// Change the admin password. Wrong current password answers 403 (not 401,
+/// which the frontend treats as an expired session) and counts toward the
+/// per-IP login throttle. On success every session is revoked and the
+/// caller gets a fresh session cookie.
+async fn admin_change_password(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<ChangePasswordPayload>,
+) -> Result<Response, AppError> {
+    ensure_admin(&state, &headers).await?;
+
+    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
+    let now = std::time::Instant::now();
+    if !state.login_throttle.is_allowed(&throttle_key, now) {
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
+    }
+    if payload.new_password.len() < MIN_PASSWORD_LEN {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+
+    let stored = state
+        .db
+        .call(|db| db.get_setting("admin_password_hash"))
+        .await?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if !check_password(payload.current_password, stored).await? {
+        state.login_throttle.record_failure(&throttle_key, now);
+        warn!("Rejected admin password change from {throttle_key}: wrong current password");
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    state.login_throttle.reset(&throttle_key);
+
+    let new_password = payload.new_password;
+    let hash = tokio::task::spawn_blocking(move || hash_password(&new_password)).await??;
+    let revoked = state
+        .db
+        .call(move |db| db.replace_admin_password(&hash))
+        .await?;
+    info!("Admin password changed; {revoked} session(s) logged out");
+
+    new_session_response(&state, "Passwort geändert").await
 }
 
 // --- Public User Portal Handlers ---
@@ -490,21 +630,35 @@ async fn lookup_mac_with_fallback(arp: &ArpTable, ip_str: &str) -> Option<String
     None
 }
 
+/// Pick the MAC for a bypass request. The ARP table wins; a client-supplied
+/// MAC is only a fallback and is marked unverified so the admin can check it
+/// before approving (Phase 0 decision 3: keep it, admin verifies).
+fn resolve_request_mac(
+    arp_mac: Option<String>,
+    user_mac: Option<String>,
+) -> (Option<String>, bool) {
+    match (arp_mac, user_mac) {
+        (Some(arp), _) => (Some(arp), true),
+        (None, user) => (user, false),
+    }
+}
+
 async fn public_me(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Result<Json<PublicMeResponse>, StatusCode> {
-    let client_ip = extract_client_ip(&headers, peer);
+) -> Result<Json<PublicMeResponse>, AppError> {
+    let client_ip = extract_client_ip(&headers, peer, state.trust_proxy_headers);
     let client_mac = lookup_mac_with_fallback(&state.arp, &client_ip).await;
     let active_bypass = state
         .bypass
         .active_bypass_for(&client_ip, client_mac.as_deref());
 
+    let (ip, mac) = (client_ip.clone(), client_mac.clone());
     let recent_requests = state
         .db
-        .list_bypass_requests_for_client(&client_ip, client_mac.as_deref())
-        .map_err(internal)?;
+        .call(move |db| db.list_bypass_requests_for_client(&ip, mac.as_deref()))
+        .await?;
 
     Ok(Json(PublicMeResponse {
         client_ip,
@@ -520,18 +674,26 @@ async fn create_bypass_request(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<CreateBypassRequestPayload>,
-) -> Result<Json<BypassRequest>, StatusCode> {
+) -> Result<Json<BypassRequest>, AppError> {
     if !(1..=1440).contains(&payload.duration_minutes) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
-    let client_ip = extract_client_ip(&headers, peer);
+    let client_ip = extract_client_ip(&headers, peer, state.trust_proxy_headers);
+    if !state
+        .bypass_request_limiter
+        .try_acquire(&client_ip, std::time::Instant::now())
+    {
+        warn!("Bypass request rate limit hit for {client_ip}");
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
+    }
+    let ip = client_ip.clone();
     let pending_count = state
         .db
-        .count_pending_requests_for_ip(&client_ip)
-        .map_err(internal)?;
+        .call(move |db| db.count_pending_requests_for_ip(&ip))
+        .await?;
     if pending_count >= 3 {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     let arp_mac = lookup_mac_with_fallback(&state.arp, &client_ip).await;
@@ -539,33 +701,33 @@ async fn create_bypass_request(
         Some("") | None => None,
         Some(raw) => Some(normalize_mac(raw).ok_or(StatusCode::BAD_REQUEST)?),
     };
-    let resolved_mac = arp_mac.or(user_mac);
+    let (resolved_mac, mac_verified) = resolve_request_mac(arp_mac, user_mac);
 
-    let device_name = payload
-        .device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let reason = payload
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let device_name = non_empty(payload.device_name);
+    let reason = non_empty(payload.reason);
+    let duration_minutes = payload.duration_minutes;
 
     let created = state
         .db
-        .create_bypass_request(
-            &client_ip,
-            resolved_mac.as_deref(),
-            device_name,
-            reason,
-            payload.duration_minutes,
-        )
-        .map_err(internal)?;
+        .call(move |db| {
+            db.create_bypass_request(
+                &client_ip,
+                resolved_mac.as_deref(),
+                mac_verified,
+                device_name.as_deref(),
+                reason.as_deref(),
+                duration_minutes,
+            )
+        })
+        .await?;
 
     info!(
-        "New bypass request #{} from {} (MAC: {:?}) for {} min",
-        created.id, created.client_ip, created.client_mac, created.duration_minutes
+        "New bypass request #{} from {} (MAC: {:?}, verified: {}) for {} min",
+        created.id,
+        created.client_ip,
+        created.client_mac,
+        created.mac_verified,
+        created.duration_minutes
     );
     Ok(Json(created))
 }
@@ -575,13 +737,20 @@ async fn create_bypass_request(
 async fn get_stats(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<DashboardStatsResponse>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<DashboardStatsResponse>, AppError> {
+    ensure_admin(&state, &headers).await?;
 
-    let stats = state.db.get_stats().map_err(internal)?;
+    let stats = state.db.call(|db| db.get_stats()).await?;
     let (blocked_rules_count, allowed_rules_count) = state.filter.count_rules();
     let cache_entries = state.dns_server.cache().entry_count().await;
-    let pending_requests_count = state.db.count_pending_requests().unwrap_or(0);
+    let pending_requests_count = state
+        .db
+        .call(|db| db.count_pending_requests())
+        .await
+        .unwrap_or_else(|e| {
+            warn!("Failed to count pending bypass requests: {e:#}");
+            0
+        });
     let active_bypasses_count = state.bypass.list_active().len();
 
     Ok(Json(DashboardStatsResponse {
@@ -600,8 +769,8 @@ async fn set_pause(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<PausePayload>,
-) -> Result<Json<ActionResult>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<ActionResult>, AppError> {
+    ensure_admin(&state, &headers).await?;
     state.filter.set_paused(payload.paused);
     info!("DNS blocking paused = {}", payload.paused);
     Ok(Json(ActionResult {
@@ -618,22 +787,22 @@ async fn get_queries(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<QueryParams>,
-) -> Result<Json<Vec<StoredQuery>>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<Vec<StoredQuery>>, AppError> {
+    ensure_admin(&state, &headers).await?;
     let limit = params.limit.unwrap_or(100);
     let rows = state
         .db
-        .get_queries(limit, params.search.as_deref(), params.status.as_deref())
-        .map_err(internal)?;
+        .call(move |db| db.get_queries(limit, params.search.as_deref(), params.status.as_deref()))
+        .await?;
     Ok(Json(rows))
 }
 
 async fn get_rules(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<CustomRule>>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    let rules = state.db.list_rules().map_err(internal)?;
+) -> Result<Json<Vec<CustomRule>>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    let rules = state.db.call(|db| db.list_rules()).await?;
     Ok(Json(rules))
 }
 
@@ -641,22 +810,26 @@ async fn add_rule(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<RulePayload>,
-) -> Result<Json<ActionResult>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<ActionResult>, AppError> {
+    ensure_admin(&state, &headers).await?;
     let domain = payload
         .domain
         .trim()
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if domain.is_empty() || !domain.contains('.') {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let rule_type = match payload.rule_type.as_str() {
         "allow" | "whitelist" => "allow",
         _ => "block",
     };
 
-    state.db.upsert_rule(&domain, rule_type).map_err(internal)?;
+    let d = domain.clone();
+    state
+        .db
+        .call(move |db| db.upsert_rule(&d, rule_type))
+        .await?;
 
     if rule_type == "allow" {
         state.filter.remove_blocked(&domain);
@@ -676,9 +849,10 @@ async fn delete_rule(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(domain): Path<String>,
-) -> Result<Json<ActionResult>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    state.db.delete_rule(&domain).map_err(internal)?;
+) -> Result<Json<ActionResult>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    let d = domain.clone();
+    state.db.call(move |db| db.delete_rule(&d)).await?;
     state.filter.remove_blocked(&domain);
     state.filter.remove_allowed(&domain);
 
@@ -691,9 +865,9 @@ async fn delete_rule(
 async fn get_lists(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<BlocklistRecord>>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    let lists = state.db.list_blocklists().map_err(internal)?;
+) -> Result<Json<Vec<BlocklistRecord>>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    let lists = state.db.call(|db| db.list_blocklists()).await?;
     Ok(Json(lists))
 }
 
@@ -701,18 +875,29 @@ async fn add_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<AddListPayload>,
-) -> Result<Json<ActionResult>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<ActionResult>, AppError> {
+    ensure_admin(&state, &headers).await?;
     if payload.name.trim().is_empty() || !payload.url.trim().starts_with("http") {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
-    let id = state
-        .db
-        .add_blocklist(&payload.name, &payload.url)
-        .map_err(|_| StatusCode::CONFLICT)?;
+    let (name, url) = (payload.name.clone(), payload.url.clone());
+    let id = match state.db.call(move |db| db.add_blocklist(&name, &url)).await {
+        Ok(id) => id,
+        Err(e) if is_constraint_violation(&e) => return Err(StatusCode::CONFLICT.into()),
+        Err(e) => return Err(e.into()),
+    };
 
-    if let Ok(count) = state.filter.load_from_url(payload.url.trim()).await {
-        let _ = state.db.update_blocklist_count(id, count);
+    match state.filter.load_from_url(payload.url.trim()).await {
+        Ok(count) => {
+            if let Err(e) = state
+                .db
+                .call(move |db| db.update_blocklist_count(id, count))
+                .await
+            {
+                warn!("Failed to store rule count for new blocklist #{id}: {e:#}");
+            }
+        }
+        Err(e) => warn!("Failed to load new blocklist '{}': {e:#}", payload.name),
     }
 
     Ok(Json(ActionResult {
@@ -726,17 +911,20 @@ async fn toggle_list(
     headers: HeaderMap,
     Path(id): Path<i64>,
     Json(payload): Json<ToggleListPayload>,
-) -> Result<Json<ActionResult>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<ActionResult>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    let enabled = payload.enabled;
     state
         .db
-        .toggle_blocklist(id, payload.enabled)
-        .map_err(internal)?;
+        .call(move |db| db.toggle_blocklist(id, enabled))
+        .await?;
 
     let db = state.db.clone();
     let filter = state.filter.clone();
     tokio::spawn(async move {
-        let _ = reload_all_filters(&db, &filter).await;
+        if let Err(e) = reload_all_filters(&db, &filter).await {
+            warn!("Filter reload after blocklist change failed: {e:#}");
+        }
     });
 
     Ok(Json(ActionResult {
@@ -749,14 +937,16 @@ async fn delete_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<Json<ActionResult>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    state.db.delete_blocklist(id).map_err(internal)?;
+) -> Result<Json<ActionResult>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    state.db.call(move |db| db.delete_blocklist(id)).await?;
 
     let db = state.db.clone();
     let filter = state.filter.clone();
     tokio::spawn(async move {
-        let _ = reload_all_filters(&db, &filter).await;
+        if let Err(e) = reload_all_filters(&db, &filter).await {
+            warn!("Filter reload after blocklist change failed: {e:#}");
+        }
     });
 
     Ok(Json(ActionResult {
@@ -768,11 +958,9 @@ async fn delete_list(
 async fn refresh_lists(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ActionResult>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    let count = reload_all_filters(&state.db, &state.filter)
-        .await
-        .map_err(internal)?;
+) -> Result<Json<ActionResult>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    let count = reload_all_filters(&state.db, &state.filter).await?;
 
     Ok(Json(ActionResult {
         ok: true,
@@ -785,8 +973,8 @@ async fn refresh_lists(
 async fn admin_clients(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<KnownClient>>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<Vec<KnownClient>>, AppError> {
+    ensure_admin(&state, &headers).await?;
     state.arp.refresh().await;
 
     let mut merged: BTreeMap<String, (Option<String>, i64)> = BTreeMap::new();
@@ -794,7 +982,7 @@ async fn admin_clients(
         merged.insert(ip, (Some(mac), 0));
     }
 
-    let recent = state.db.list_recent_clients().map_err(internal)?;
+    let recent = state.db.call(|db| db.list_recent_clients()).await?;
     for (ip, mac, count) in recent {
         merged
             .entry(ip)
@@ -827,9 +1015,9 @@ async fn admin_clients(
 async fn admin_list_bypass_requests(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<BypassRequest>>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    let list = state.db.list_all_bypass_requests().map_err(internal)?;
+) -> Result<Json<Vec<BypassRequest>>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    let list = state.db.call(|db| db.list_all_bypass_requests()).await?;
     Ok(Json(list))
 }
 
@@ -838,12 +1026,12 @@ async fn admin_approve_bypass_request(
     headers: HeaderMap,
     Path(id): Path<i64>,
     Json(payload): Json<ApproveBypassPayload>,
-) -> Result<Json<ClientBypass>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<ClientBypass>, AppError> {
+    ensure_admin(&state, &headers).await?;
     let req = state
         .db
-        .get_bypass_request(id)
-        .map_err(internal)?
+        .call(move |db| db.get_bypass_request(id))
+        .await?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let minutes = payload
@@ -852,29 +1040,25 @@ async fn admin_approve_bypass_request(
         .clamp(1, 10_080);
     let expires_at = Some(Utc::now() + Duration::minutes(minutes));
 
+    let admin_note = non_empty(payload.admin_note);
+    let bypass_mgr = state.bypass.clone();
+    let r = req.clone();
     let bypass = state
         .db
-        .create_bypass(
-            Some(&req.client_ip),
-            req.client_mac.as_deref(),
-            req.device_name.as_deref(),
-            req.reason.as_deref(),
-            "request",
-            expires_at,
-        )
-        .map_err(internal)?;
-
-    let admin_note = payload
-        .admin_note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    state
-        .db
-        .decide_bypass_request(id, "approved", admin_note)
-        .map_err(internal)?;
-
-    sync_bypasses(&state.db, &state.bypass).map_err(internal)?;
+        .call(move |db| {
+            let bypass = db.create_bypass(
+                Some(&r.client_ip),
+                r.client_mac.as_deref(),
+                r.device_name.as_deref(),
+                r.reason.as_deref(),
+                "request",
+                expires_at,
+            )?;
+            db.decide_bypass_request(id, "approved", admin_note.as_deref())?;
+            sync_bypasses(db, &bypass_mgr)?;
+            Ok(bypass)
+        })
+        .await?;
     info!(
         "Approved bypass request #{} -> bypass #{} for IP {} (MAC: {:?}) for {} min",
         id, bypass.id, req.client_ip, req.client_mac, minutes
@@ -887,23 +1071,19 @@ async fn admin_reject_bypass_request(
     headers: HeaderMap,
     Path(id): Path<i64>,
     Json(payload): Json<RejectBypassPayload>,
-) -> Result<Json<ActionResult>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    let _req = state
-        .db
-        .get_bypass_request(id)
-        .map_err(internal)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    let admin_note = payload
-        .admin_note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+) -> Result<Json<ActionResult>, AppError> {
+    ensure_admin(&state, &headers).await?;
     state
         .db
-        .decide_bypass_request(id, "rejected", admin_note)
-        .map_err(internal)?;
+        .call(move |db| db.get_bypass_request(id))
+        .await?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let admin_note = non_empty(payload.admin_note);
+    state
+        .db
+        .call(move |db| db.decide_bypass_request(id, "rejected", admin_note.as_deref()))
+        .await?;
 
     Ok(Json(ActionResult {
         ok: true,
@@ -914,9 +1094,9 @@ async fn admin_reject_bypass_request(
 async fn admin_list_bypasses(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ClientBypass>>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    let list = state.db.list_active_bypasses().map_err(internal)?;
+) -> Result<Json<Vec<ClientBypass>>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    let list = state.db.call(|db| db.list_active_bypasses()).await?;
     Ok(Json(list))
 }
 
@@ -924,8 +1104,8 @@ async fn admin_create_bypass(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<CreateAdminBypassPayload>,
-) -> Result<Json<ClientBypass>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<ClientBypass>, AppError> {
+    ensure_admin(&state, &headers).await?;
 
     let clean_ip = match payload.client_ip.as_deref().map(str::trim) {
         Some("") | None => None,
@@ -942,7 +1122,7 @@ async fn admin_create_bypass(
     };
 
     if clean_ip.is_none() && clean_mac.is_none() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     let expires_at = match payload.duration_minutes {
@@ -950,30 +1130,25 @@ async fn admin_create_bypass(
         _ => None, // Unbefristet
     };
 
-    let device_name = payload
-        .device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let reason = payload
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let device_name = non_empty(payload.device_name);
+    let reason = non_empty(payload.reason);
 
+    let bypass_mgr = state.bypass.clone();
     let bypass = state
         .db
-        .create_bypass(
-            clean_ip.as_deref(),
-            clean_mac.as_deref(),
-            device_name,
-            reason,
-            "admin",
-            expires_at,
-        )
-        .map_err(internal)?;
-
-    sync_bypasses(&state.db, &state.bypass).map_err(internal)?;
+        .call(move |db| {
+            let bypass = db.create_bypass(
+                clean_ip.as_deref(),
+                clean_mac.as_deref(),
+                device_name.as_deref(),
+                reason.as_deref(),
+                "admin",
+                expires_at,
+            )?;
+            sync_bypasses(db, &bypass_mgr)?;
+            Ok(bypass)
+        })
+        .await?;
     info!(
         "Admin created bypass #{} for IP={:?}, MAC={:?}",
         bypass.id, bypass.client_ip, bypass.client_mac
@@ -985,10 +1160,16 @@ async fn admin_revoke_bypass(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<Json<ActionResult>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    state.db.revoke_bypass(id).map_err(internal)?;
-    sync_bypasses(&state.db, &state.bypass).map_err(internal)?;
+) -> Result<Json<ActionResult>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    let bypass_mgr = state.bypass.clone();
+    state
+        .db
+        .call(move |db| {
+            db.revoke_bypass(id)?;
+            sync_bypasses(db, &bypass_mgr)
+        })
+        .await?;
     Ok(Json(ActionResult {
         ok: true,
         message: "Freigabe widerrufen".to_string(),
@@ -1016,9 +1197,9 @@ fn is_valid_local_domain(domain: &str) -> bool {
 async fn admin_list_local_dns(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<LocalDnsRecord>>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    let records = state.db.list_local_dns().map_err(internal)?;
+) -> Result<Json<Vec<LocalDnsRecord>>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    let records = state.db.call(|db| db.list_local_dns()).await?;
     Ok(Json(records))
 }
 
@@ -1026,8 +1207,8 @@ async fn admin_upsert_local_dns(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<UpsertLocalDnsPayload>,
-) -> Result<Json<LocalDnsRecord>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<LocalDnsRecord>, AppError> {
+    ensure_admin(&state, &headers).await?;
 
     let domain = payload
         .domain
@@ -1035,7 +1216,7 @@ async fn admin_upsert_local_dns(
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if !is_valid_local_domain(&domain) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     let record_type = payload.record_type.trim().to_ascii_uppercase();
@@ -1052,16 +1233,20 @@ async fn admin_upsert_local_dns(
             .parse::<Ipv6Addr>()
             .map_err(|_| StatusCode::BAD_REQUEST)?
             .to_string(),
-        _ => return Err(StatusCode::BAD_REQUEST),
+        _ => return Err(StatusCode::BAD_REQUEST.into()),
     };
 
     let ttl = payload.ttl.unwrap_or(300).clamp(10, 86400) as u32;
 
+    let store = state.local_dns.clone();
     let record = state
         .db
-        .upsert_local_dns(&domain, &record_type, &clean_value, ttl)
-        .map_err(internal)?;
-    sync_local_dns(&state.db, &state.local_dns).map_err(internal)?;
+        .call(move |db| {
+            let record = db.upsert_local_dns(&domain, &record_type, &clean_value, ttl)?;
+            sync_local_dns(db, &store)?;
+            Ok(record)
+        })
+        .await?;
 
     info!(
         "Upserted Local DNS record #{}: {} {} -> {} (ttl={}s)",
@@ -1074,10 +1259,16 @@ async fn admin_delete_local_dns(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<Json<ActionResult>, StatusCode> {
-    ensure_admin(&state, &headers)?;
-    state.db.delete_local_dns(id).map_err(internal)?;
-    sync_local_dns(&state.db, &state.local_dns).map_err(internal)?;
+) -> Result<Json<ActionResult>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    let store = state.local_dns.clone();
+    state
+        .db
+        .call(move |db| {
+            db.delete_local_dns(id)?;
+            sync_local_dns(db, &store)
+        })
+        .await?;
     Ok(Json(ActionResult {
         ok: true,
         message: "Local DNS record deleted".to_string(),
@@ -1087,8 +1278,8 @@ async fn admin_delete_local_dns(
 async fn admin_get_upstreams(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<UpstreamsResponse>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<UpstreamsResponse>, AppError> {
+    ensure_admin(&state, &headers).await?;
     Ok(Json(UpstreamsResponse {
         upstreams: state.dns_server.current_upstreams(),
     }))
@@ -1098,8 +1289,8 @@ async fn admin_set_upstreams(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<UpdateUpstreamsPayload>,
-) -> Result<Json<UpdateUpstreamsResponse>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<UpdateUpstreamsResponse>, AppError> {
+    ensure_admin(&state, &headers).await?;
 
     let cleaned: Vec<String> = payload
         .upstreams
@@ -1107,7 +1298,7 @@ async fn admin_set_upstreams(
         .map(|s| s.trim().to_string())
         .collect();
     if cleaned.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     for entry in &cleaned {
@@ -1118,7 +1309,11 @@ async fn admin_set_upstreams(
         Arc::new(UpstreamResolver::new(&cleaned).map_err(|_| StatusCode::BAD_REQUEST)?);
     let active = new_resolver.configured_upstreams();
 
-    state.db.set_upstreams_setting(&active).map_err(internal)?;
+    let to_store = active.clone();
+    state
+        .db
+        .call(move |db| db.set_upstreams_setting(&to_store))
+        .await?;
 
     state.dns_server.replace_upstream(new_resolver);
     info!("Updated live DNS upstreams: {:?}", active);
@@ -1133,52 +1328,71 @@ async fn admin_test_upstream(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<TestUpstreamPayload>,
-) -> Result<Json<TestUpstreamResponse>, StatusCode> {
-    ensure_admin(&state, &headers)?;
+) -> Result<Json<TestUpstreamResponse>, AppError> {
+    ensure_admin(&state, &headers).await?;
 
+    // Only strings that are valid upstream specs (https:// DoH, quic:// DoQ,
+    // udp:// or bare IP[:port]) may be probed. Loopback/LAN targets stay
+    // allowed: local resolvers are legitimate upstreams.
     let trimmed = payload.upstream.trim();
-    if trimmed.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+    if trimmed.is_empty() || trimmed.len() > MAX_UPSTREAM_LEN {
+        return Err(StatusCode::BAD_REQUEST.into());
     }
-
     let canonical_name = UpstreamProtocol::parse(trimmed)
-        .map(|p| p.display_name())
-        .unwrap_or_else(|_| trimmed.to_string());
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .display_name();
 
-    match test_upstream(trimmed).await {
-        Ok((latency_ms, answers)) => Ok(Json(TestUpstreamResponse {
+    Ok(Json(
+        run_upstream_test(canonical_name, UPSTREAM_TEST_TIMEOUT).await,
+    ))
+}
+
+const MAX_UPSTREAM_LEN: usize = 512;
+/// Upper bound for one upstream test, so a slow or blackholed target can't
+/// hold the request open for the sum of the per-protocol timeouts.
+const UPSTREAM_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+async fn run_upstream_test(upstream: String, limit: std::time::Duration) -> TestUpstreamResponse {
+    let result = match tokio::time::timeout(limit, test_upstream(&upstream)).await {
+        Ok(res) => res,
+        Err(_) => Err(anyhow::anyhow!(
+            "Upstream test timed out after {} ms",
+            limit.as_millis()
+        )),
+    };
+    match result {
+        Ok((latency_ms, answers)) => TestUpstreamResponse {
             ok: true,
-            upstream: canonical_name,
+            upstream,
             latency_ms,
             answers,
             error: None,
-        })),
-        Err(err) => Ok(Json(TestUpstreamResponse {
+        },
+        Err(err) => TestUpstreamResponse {
             ok: false,
-            upstream: canonical_name,
+            upstream,
             latency_ms: 0.0,
             answers: Vec::new(),
             error: Some(err.to_string()),
-        })),
+        },
     }
 }
 
 // --- WebSocket & Static Assets ---
 
+/// Live query stream. Authenticated only by session cookie or
+/// `Authorization: Bearer`; tokens in the URL would end up in access logs.
+/// Auth is checked before the upgrade so unauthenticated clients always get 401.
 async fn ws_handler(
-    ws: WebSocketUpgrade,
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<WsQueryParams>,
-) -> Result<Response, StatusCode> {
-    let token = extract_session_token(&headers).or(query.token);
-    let Some(t) = token else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
-    if !state.db.validate_session(&t).unwrap_or(false) {
-        return Err(StatusCode::UNAUTHORIZED);
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, AppError> {
+    ensure_admin(&state, &headers).await?;
+    match ws {
+        Ok(ws) => Ok(ws.on_upgrade(move |socket| handle_ws(socket, state))),
+        Err(rejection) => Ok(rejection.into_response()),
     }
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, state)))
 }
 
 async fn handle_ws(mut socket: WebSocket, state: AppState) {
@@ -1246,6 +1460,8 @@ mod tests {
             arp,
             local_dns,
             login_throttle: Arc::new(LoginThrottle::new()),
+            bypass_request_limiter: Arc::new(RateLimiter::for_bypass_requests()),
+            trust_proxy_headers: false,
             setup_token: Arc::new(SetupToken::new(Some(TEST_SETUP_TOKEN.to_string()))),
         };
         (state, token)
@@ -1521,22 +1737,459 @@ mod tests {
             serde_json::json!(["https://doh.dns.sb/dns-query", "udp://1.1.1.1:53"])
         );
 
-        // POST /api/admin/upstreams/test with invalid upstream returns ok=false, error!=null
+        // POST /api/admin/upstreams/test only accepts valid upstream specs
+        for bad in [
+            "http://invalid.example",
+            "",
+            "ftp://10.0.0.1",
+            "not an upstream",
+            "file:///etc/passwd",
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/upstreams/test")
+                .header(
+                    header::COOKIE,
+                    format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "upstream": bad }).to_string(),
+                ))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "upstream {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_upstream_test_is_time_limited() {
+        // TEST-NET-1 never answers; the core UDP timeout is 3 s, ours fires first
+        let started = std::time::Instant::now();
+        let resp = run_upstream_test(
+            "udp://192.0.2.1:53".to_string(),
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!resp.ok);
+        assert_eq!(resp.upstream, "udp://192.0.2.1:53");
+        assert!(resp.error.unwrap().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn test_add_duplicate_blocklist_is_conflict() {
+        let (state, token) = test_app_state();
+        let app = build_router(state);
+        let body = format!(
+            r#"{{"name":"dup","url":"{}"}}"#,
+            crate::db::HAGEZI_PRO_PLUS_URL
+        );
         let req = Request::builder()
             .method(Method::POST)
-            .uri("/api/admin/upstreams/test")
+            .uri("/api/lists")
             .header(
                 header::COOKIE,
                 format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
             )
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"upstream":"http://invalid.example"}"#))
+            .body(Body::from(body))
             .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[test]
+    fn test_resolve_request_mac_prefers_arp() {
+        let arp = Some("aa:bb:cc:dd:ee:ff".to_string());
+        let user = Some("11:22:33:44:55:66".to_string());
+        assert_eq!(
+            resolve_request_mac(arp.clone(), user.clone()),
+            (arp.clone(), true)
+        );
+        assert_eq!(resolve_request_mac(arp.clone(), None), (arp, true));
+        assert_eq!(resolve_request_mac(None, user.clone()), (user, false));
+        assert_eq!(resolve_request_mac(None, None), (None, false));
+    }
+
+    fn public_bypass_request(peer: [u8; 4], body: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/public/bypass-requests")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(SocketAddr::from((peer, 40000))))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_client_supplied_mac_is_unverified() {
+        let (state, token) = test_app_state();
+        let app = build_router(state);
+        // TEST-NET-3 address: never present in the host ARP table
+        let resp = app
+            .clone()
+            .oneshot(public_bypass_request(
+                [203, 0, 113, 9],
+                r#"{"duration_minutes":30,"client_mac":"AA-BB-CC-DD-EE-01"}"#,
+            ))
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let test_err = json_body(resp).await;
-        assert_eq!(test_err["ok"], false);
-        assert!(test_err["error"].as_str().is_some());
+        let body = json_body(resp).await;
+        assert_eq!(body["client_mac"], "aa:bb:cc:dd:ee:01");
+        assert_eq!(body["mac_verified"], false);
+
+        // Admin list exposes the flag too
+        let req = Request::builder()
+            .uri("/api/admin/bypass-requests")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let list = json_body(app.oneshot(req).await.unwrap()).await;
+        assert_eq!(list[0]["mac_verified"], false);
+    }
+
+    fn password_request(cookie: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/admin/password")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::COOKIE,
+                format!("{}={cookie}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .extension(ConnectInfo(SocketAddr::from(([192, 168, 1, 60], 50000))))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn stats_request(cookie: &str) -> Request<Body> {
+        Request::builder()
+            .uri("/api/stats")
+            .header(
+                header::COOKIE,
+                format!("{}={cookie}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn session_from_set_cookie(resp: &Response) -> String {
+        let raw = resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("session cookie")
+            .to_str()
+            .unwrap();
+        let prefix = format!("{}=", crate::auth::SESSION_COOKIE_NAME);
+        raw.split(';')
+            .next()
+            .unwrap()
+            .strip_prefix(&prefix)
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_change_password_flow() {
+        let (state, token) = test_app_state();
+        state
+            .db
+            .set_setting("admin_password_hash", &hash_password("old-secret").unwrap())
+            .unwrap();
+        let other_session = "second_device_session";
+        state.db.create_session(other_session, 24).unwrap();
+        let app = build_router(state.clone());
+
+        // Not logged in -> 401
+        let resp = app
+            .clone()
+            .oneshot(password_request(
+                "bogus",
+                r#"{"current_password":"old-secret","new_password":"new-secret"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong current password -> 403 (not 401) and the session survives
+        let resp = app
+            .clone()
+            .oneshot(password_request(
+                &token,
+                r#"{"current_password":"nope","new_password":"new-secret"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = app.clone().oneshot(stats_request(&token)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // New password too short -> 400
+        let resp = app
+            .clone()
+            .oneshot(password_request(
+                &token,
+                r#"{"current_password":"old-secret","new_password":"short"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Success -> 200 with a fresh cookie
+        let resp = app
+            .clone()
+            .oneshot(password_request(
+                &token,
+                r#"{"current_password":"old-secret","new_password":"new-secret"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let new_token = session_from_set_cookie(&resp);
+        let body = json_body(resp).await;
+        assert_eq!(body["ok"], true);
+        assert!(body["message"].is_string());
+        assert_ne!(new_token, token);
+
+        // All old sessions are gone, the new one works
+        for old in [token.as_str(), other_session] {
+            let resp = app.clone().oneshot(stats_request(old)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let resp = app
+            .clone()
+            .oneshot(stats_request(&new_token))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let stored = state
+            .db
+            .get_setting("admin_password_hash")
+            .unwrap()
+            .unwrap();
+        assert!(verify_password("new-secret", &stored));
+        assert!(!verify_password("old-secret", &stored));
+    }
+
+    #[tokio::test]
+    async fn test_change_password_wrong_current_is_throttled() {
+        let (state, token) = test_app_state();
+        state
+            .db
+            .set_setting("admin_password_hash", &hash_password("old-secret").unwrap())
+            .unwrap();
+        let app = build_router(state);
+        let wrong = r#"{"current_password":"guess","new_password":"new-secret"}"#;
+        for _ in 0..crate::auth::LOGIN_MAX_FAILURES {
+            let resp = app
+                .clone()
+                .oneshot(password_request(&token, wrong))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        // Locked out, even with the right password
+        let resp = app
+            .oneshot(password_request(
+                &token,
+                r#"{"current_password":"old-secret","new_password":"new-secret"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn test_bypass_request_rate_limit_per_ip() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state.clone());
+        let body = r#"{"duration_minutes":15}"#;
+
+        for i in 0..crate::auth::BYPASS_REQUEST_LIMIT {
+            let resp = app
+                .clone()
+                .oneshot(public_bypass_request([203, 0, 113, 20], body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "request {i}");
+            // Decide it so the separate 3-pending cap never triggers
+            let id = json_body(resp).await["id"].as_i64().unwrap();
+            state
+                .db
+                .decide_bypass_request(id, "rejected", None)
+                .unwrap();
+        }
+
+        let resp = app
+            .clone()
+            .oneshot(public_bypass_request([203, 0, 113, 20], body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Another client is not affected
+        let resp = app
+            .oneshot(public_bypass_request([203, 0, 113, 21], body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_pending_cap_still_applies() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state);
+        let body = r#"{"duration_minutes":15}"#;
+        for _ in 0..3 {
+            let resp = app
+                .clone()
+                .oneshot(public_bypass_request([203, 0, 113, 30], body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let resp = app
+            .oneshot(public_bypass_request([203, 0, 113, 30], body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn test_extract_client_ip_proxy_trust_modes() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.7, 10.0.0.1".parse().unwrap());
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let lan = SocketAddr::from(([192, 168, 1, 9], 1234));
+
+        // Default: headers ignored, even from loopback
+        assert_eq!(extract_client_ip(&headers, loopback, false), "127.0.0.1");
+        // Enabled: honoured from loopback only
+        assert_eq!(extract_client_ip(&headers, loopback, true), "203.0.113.7");
+        assert_eq!(extract_client_ip(&headers, lan, true), "192.168.1.9");
+
+        let mut real_ip = HeaderMap::new();
+        real_ip.insert("x-real-ip", "203.0.113.8".parse().unwrap());
+        assert_eq!(extract_client_ip(&real_ip, loopback, false), "127.0.0.1");
+        assert_eq!(extract_client_ip(&real_ip, loopback, true), "203.0.113.8");
+
+        // Garbage header falls back to the peer
+        let mut bad = HeaderMap::new();
+        bad.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
+        assert_eq!(extract_client_ip(&bad, loopback, true), "127.0.0.1");
+    }
+
+    async fn public_me_ip(state: AppState) -> serde_json::Value {
+        let req = Request::builder()
+            .uri("/api/public/me")
+            .header("x-forwarded-for", "203.0.113.50")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+            .body(Body::empty())
+            .unwrap();
+        let resp = build_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        json_body(resp).await["client_ip"].clone()
+    }
+
+    #[tokio::test]
+    async fn test_proxy_headers_respect_app_state_flag() {
+        let (state, _token) = test_app_state();
+        assert_eq!(public_me_ip(state.clone()).await, "127.0.0.1");
+        let trusted = AppState {
+            trust_proxy_headers: true,
+            ..state
+        };
+        assert_eq!(public_me_ip(trusted).await, "203.0.113.50");
+    }
+
+    #[tokio::test]
+    async fn test_health_endpoint_is_public() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state);
+        let req = Request::builder()
+            .uri("/api/health")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(resp).await,
+            serde_json::json!({"status": "ok", "db": "ok"})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_health_degraded_shape() {
+        let resp = health_response(false);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_body(resp).await,
+            serde_json::json!({"status": "degraded", "db": "error"})
+        );
+    }
+
+    fn ws_request(uri: &str, cookie: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==");
+        if let Some(token) = cookie {
+            builder = builder.header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            );
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_ws_rejects_query_token() {
+        let (state, token) = test_app_state();
+        let app = build_router(state);
+
+        // A valid token in the URL is no longer accepted
+        let resp = app
+            .clone()
+            .oneshot(ws_request(&format!("/api/ws?token={token}"), None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // No credentials at all
+        let resp = app
+            .clone()
+            .oneshot(ws_request("/api/ws", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Cookie passes auth (the upgrade itself can't complete in oneshot tests)
+        let resp = app
+            .clone()
+            .oneshot(ws_request("/api/ws", Some(&token)))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Bearer header passes auth too
+        let mut req = ws_request("/api/ws", None);
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        let resp = app.oneshot(req).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     fn setup_request(body: &str) -> Request<Body> {

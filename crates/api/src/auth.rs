@@ -227,6 +227,85 @@ mod throttle_tests {
     }
 }
 
+/// Public bypass requests allowed per client IP within `BYPASS_REQUEST_WINDOW`.
+pub const BYPASS_REQUEST_LIMIT: usize = 10;
+pub const BYPASS_REQUEST_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// In-memory sliding-window rate limiter keyed by client (e.g. IP).
+pub struct RateLimiter {
+    max: usize,
+    window: std::time::Duration,
+    hits: std::sync::Mutex<
+        std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+    >,
+}
+
+impl RateLimiter {
+    pub fn new(max: usize, window: std::time::Duration) -> Self {
+        Self {
+            max,
+            window,
+            hits: Default::default(),
+        }
+    }
+
+    /// Limiter for `POST /api/public/bypass-requests`.
+    pub fn for_bypass_requests() -> Self {
+        Self::new(BYPASS_REQUEST_LIMIT, BYPASS_REQUEST_WINDOW)
+    }
+
+    /// Record an attempt and return `true` if it is within the limit.
+    /// Rejected attempts are not recorded, so a blocked client regains
+    /// access as soon as its oldest counted attempt leaves the window.
+    pub fn try_acquire(&self, key: &str, now: std::time::Instant) -> bool {
+        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        let window = self.window;
+        let expired = |t: &std::time::Instant| now.duration_since(*t) >= window;
+        // Bound memory: drop clients with no attempts left in the window.
+        if hits.len() > 1024 {
+            hits.retain(|_, q| q.back().is_some_and(|t| !expired(t)));
+        }
+        let queue = hits.entry(key.to_string()).or_default();
+        while queue.front().is_some_and(expired) {
+            queue.pop_front();
+        }
+        if queue.len() >= self.max {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod rate_limiter_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn allows_up_to_max_per_window_per_key() {
+        let rl = RateLimiter::new(3, Duration::from_secs(60));
+        let now = Instant::now();
+        for _ in 0..3 {
+            assert!(rl.try_acquire("a", now));
+        }
+        assert!(!rl.try_acquire("a", now));
+        assert!(rl.try_acquire("b", now), "other clients are unaffected");
+    }
+
+    #[test]
+    fn window_slides() {
+        let rl = RateLimiter::new(2, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(rl.try_acquire("a", t0));
+        assert!(rl.try_acquire("a", t0 + Duration::from_secs(30)));
+        assert!(!rl.try_acquire("a", t0 + Duration::from_secs(59)));
+        // First attempt expired, one slot frees up
+        assert!(rl.try_acquire("a", t0 + Duration::from_secs(60)));
+        assert!(!rl.try_acquire("a", t0 + Duration::from_secs(61)));
+    }
+}
+
 /// Compare two byte strings in constant time (for equal lengths), so token
 /// checks don't leak how many leading characters matched.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

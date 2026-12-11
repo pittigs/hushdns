@@ -60,6 +60,12 @@ struct Args {
     #[arg(long, default_value_t = false, env = "DNS_RESET_ADMIN_PASSWORD")]
     reset_admin_password: bool,
 
+    /// Trust X-Forwarded-For / X-Real-IP from a loopback peer. Enable only
+    /// when the web UI sits behind a local reverse proxy; otherwise any local
+    /// process could spoof its client IP.
+    #[arg(long, default_value_t = false, env = "DNS_TRUST_PROXY_HEADERS")]
+    trust_proxy_headers: bool,
+
     /// Skip downloading remote blocklists on startup (useful for offline tests)
     #[arg(long, default_value_t = false, env = "DNS_SKIP_INITIAL_SYNC")]
     skip_initial_sync: bool,
@@ -83,6 +89,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let db = Database::open(&args.db_path)?;
+
+    if args.trust_proxy_headers {
+        info!("Trusting X-Forwarded-For / X-Real-IP from loopback peers (reverse proxy mode)");
+    }
 
     match apply_admin_password(
         &db,
@@ -179,6 +189,8 @@ async fn main() -> anyhow::Result<()> {
         arp,
         local_dns,
         login_throttle: Arc::new(dns_blocker_api::auth::LoginThrottle::new()),
+        trust_proxy_headers: args.trust_proxy_headers,
+        bypass_request_limiter: Arc::new(dns_blocker_api::auth::RateLimiter::for_bypass_requests()),
         setup_token: Arc::new(SetupToken::new(setup_token)),
     };
 
@@ -235,14 +247,19 @@ fn resolve_initial_upstreams(
     Ok(Arc::new(resolver))
 }
 
+/// Retention for query logs, rollups and bypass history (privacy, 3h).
+const RETENTION_DAYS: i64 = 30;
+
 fn spawn_maintenance_task(db: Database, filter: Arc<FilterEngine>, skip_initial_sync: bool) {
     tokio::spawn(async move {
         let twelve_hours = std::time::Duration::from_secs(12 * 3600);
         let twenty_four_hours = std::time::Duration::from_secs(24 * 3600);
         let mut blocklist_interval =
             tokio::time::interval_at(tokio::time::Instant::now() + twelve_hours, twelve_hours);
+        // First prune shortly after startup: a process restarted more often
+        // than every 24h would otherwise never enforce the retention period.
         let mut prune_interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + twenty_four_hours,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(300),
             twenty_four_hours,
         );
         blocklist_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -260,12 +277,18 @@ fn spawn_maintenance_task(db: Database, filter: Arc<FilterEngine>, skip_initial_
                 }
                 _ = prune_interval.tick() => {
                     info!("Running scheduled 24h database maintenance");
-                    match db.prune_old_queries(30) {
-                        Ok(deleted) => info!("Pruned {} query logs older than 30 days", deleted),
-                        Err(e) => warn!("Failed to prune old query logs: {}", e),
+                    match db.call(|db| db.prune_old_queries(RETENTION_DAYS)).await {
+                        Ok(deleted) => info!("Pruned {deleted} query logs older than {RETENTION_DAYS} days"),
+                        Err(e) => warn!("Failed to prune old query logs: {:#}", e),
                     }
-                    if let Err(e) = db.prune_expired_sessions() {
-                        warn!("Failed to prune expired sessions: {}", e);
+                    match db.call(|db| db.prune_old_bypass_data(RETENTION_DAYS)).await {
+                        Ok((requests, bypasses)) => info!(
+                            "Pruned {requests} bypass requests and {bypasses} inactive bypasses older than {RETENTION_DAYS} days"
+                        ),
+                        Err(e) => warn!("Failed to prune old bypass data: {:#}", e),
+                    }
+                    if let Err(e) = db.call(|db| db.prune_expired_sessions()).await {
+                        warn!("Failed to prune expired sessions: {:#}", e);
                     }
                 }
             }
@@ -312,6 +335,14 @@ fn apply_admin_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trust_proxy_headers_defaults_off_and_parses_flag() {
+        let args = Args::try_parse_from(["dns-blocker"]).unwrap();
+        assert!(!args.trust_proxy_headers);
+        let args = Args::try_parse_from(["dns-blocker", "--trust-proxy-headers"]).unwrap();
+        assert!(args.trust_proxy_headers);
+    }
 
     #[test]
     fn test_resolve_initial_upstreams_preserves_saved_setting() {
