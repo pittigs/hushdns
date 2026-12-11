@@ -1,6 +1,6 @@
 use crate::arp::ArpTable;
 use crate::bypass::BypassManager;
-use crate::cache::{CacheHit, DnsCache};
+use crate::cache::{CacheHit, CacheLookup, DnsCache};
 use crate::filter::FilterEngine;
 use crate::local_dns::LocalDnsStore;
 use crate::metrics::{bump, DnsMetrics, MetricsCounters};
@@ -109,7 +109,10 @@ async fn forward_and_cache(
 
     // Extract minimum TTL from answer records for caching
     if let Ok(parsed_resp) = Message::from_vec(&resp_bytes) {
-        if parsed_resp.response_code() == ResponseCode::NoError {
+        if parsed_resp.response_code() == ResponseCode::NXDomain {
+            // The name is gone: don't keep serving a stale answer for it.
+            cache.remove(&key).await;
+        } else if parsed_resp.response_code() == ResponseCode::NoError {
             let min_ttl = parsed_resp
                 .answers()
                 .iter()
@@ -175,6 +178,20 @@ impl DnsServer {
         self.tuning
             .prefetch_window_percent
             .store(window_percent.min(100), Ordering::Relaxed);
+    }
+
+    /// Enable/disable serve-stale (RFC 8767, default on): an expired cache
+    /// entry is answered immediately with TTL 30 s while a background refresh
+    /// runs; if upstream is down, clients keep getting the stale answer until
+    /// the stale window ends.
+    pub fn set_serve_stale(&self, enabled: bool) {
+        self.cache.set_serve_stale(enabled);
+    }
+
+    /// How long past expiry entries may be served stale (default 1 day,
+    /// [`crate::cache::DEFAULT_STALE_WINDOW`]). Applies to entries cached afterwards.
+    pub fn set_serve_stale_window(&self, window: std::time::Duration) {
+        self.cache.set_stale_window(window);
     }
 
     /// Start a background upstream refresh for `key` unless one is already in
@@ -391,12 +408,23 @@ impl DnsServer {
 
         // 2. Check In-Memory TTL Cache
         let cache_key = format!("{}:{}", domain.to_ascii_lowercase(), qtype_str);
-        if let Some(hit) = self.cache.lookup(&cache_key, request.id()).await {
-            if self.should_prefetch(&hit) && self.spawn_refresh(&cache_key, packet) {
-                bump(&self.metrics.prefetches);
-                debug!("PREFETCH {} ({})", domain, qtype_str);
+        let cached = match self.cache.lookup_with_stale(&cache_key, request.id()).await {
+            CacheLookup::Fresh(hit) => {
+                if self.should_prefetch(&hit) && self.spawn_refresh(&cache_key, packet) {
+                    bump(&self.metrics.prefetches);
+                    debug!("PREFETCH {} ({})", domain, qtype_str);
+                }
+                Some((hit.packet, "cache"))
             }
-            let cached_bytes = hit.packet;
+            CacheLookup::Stale(stale) => {
+                // RFC 8767: answer now, refresh in the background.
+                bump(&self.metrics.stale_served);
+                self.spawn_refresh(&cache_key, packet);
+                Some((stale, "cache-stale"))
+            }
+            CacheLookup::Miss => None,
+        };
+        if let Some((cached_bytes, cache_source)) = cached {
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
             let status = if would_block && is_bypassed {
                 bump(&self.metrics.bypassed);
@@ -418,7 +446,7 @@ impl DnsServer {
                 domain,
                 query_type: qtype_str,
                 status,
-                upstream: Some("cache".to_string()),
+                upstream: Some(cache_source.to_string()),
                 latency_ms,
             });
 

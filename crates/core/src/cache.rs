@@ -1,6 +1,7 @@
+use hickory_proto::op::Message;
 use moka::future::Cache;
 use moka::Expiry;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,11 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_MIN_TTL_SECS: u32 = 5;
 /// Upper bound for cached TTLs (seconds).
 pub const MAX_TTL_SECS: u32 = 3600;
+/// How long expired entries are kept for serve-stale by default (RFC 8767
+/// suggests 1-3 days).
+pub const DEFAULT_STALE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// TTL written into stale answers (RFC 8767 section 4 recommends 30 s).
+pub const STALE_ANSWER_TTL_SECS: u32 = 30;
 
 #[derive(Clone, Debug)]
 pub struct CachedResponse {
@@ -15,6 +21,9 @@ pub struct CachedResponse {
     /// Effective (clamped) TTL of the entry.
     pub ttl: Duration,
     pub inserted_at: Instant,
+    /// How long the entry stays in memory: `ttl`, plus the serve-stale window
+    /// if serve-stale was enabled at insert time.
+    pub retain: Duration,
     /// Number of times this entry has been served. Shared between clones.
     pub hits: Arc<AtomicU32>,
 }
@@ -28,7 +37,7 @@ impl Expiry<String, CachedResponse> for DnsExpiry {
         value: &CachedResponse,
         _created_at: Instant,
     ) -> Option<Duration> {
-        Some(value.ttl)
+        Some(value.retain)
     }
 
     // Re-inserting a key (e.g. a background refresh) must restart its
@@ -40,7 +49,7 @@ impl Expiry<String, CachedResponse> for DnsExpiry {
         _updated_at: Instant,
         _duration_until_expiry: Option<Duration>,
     ) -> Option<Duration> {
-        Some(value.ttl)
+        Some(value.retain)
     }
 }
 
@@ -56,9 +65,24 @@ pub struct CacheHit {
     pub hits: u32,
 }
 
+/// Result of [`DnsCache::lookup_with_stale`].
+#[derive(Clone, Debug)]
+pub enum CacheLookup {
+    Fresh(CacheHit),
+    /// Expired but within the serve-stale window. Packet has the request's
+    /// transaction ID and all TTLs set to [`STALE_ANSWER_TTL_SECS`].
+    Stale(Vec<u8>),
+    Miss,
+}
+
+/// TTL cache of raw upstream replies, bounded by entry count. With serve-stale
+/// on, expired entries stay until the stale window passes; they count toward
+/// the same capacity, so stale retention never grows memory beyond it.
 pub struct DnsCache {
     inner: Cache<String, CachedResponse>,
     min_ttl_secs: AtomicU32,
+    serve_stale: AtomicBool,
+    stale_window_secs: AtomicU64,
 }
 
 impl DnsCache {
@@ -70,6 +94,8 @@ impl DnsCache {
         Self {
             inner,
             min_ttl_secs: AtomicU32::new(DEFAULT_MIN_TTL_SECS),
+            serve_stale: AtomicBool::new(true),
+            stale_window_secs: AtomicU64::new(DEFAULT_STALE_WINDOW.as_secs()),
         }
     }
 
@@ -80,38 +106,83 @@ impl DnsCache {
             .store(secs.clamp(1, MAX_TTL_SECS), Ordering::Relaxed);
     }
 
+    /// Enable/disable keeping and serving expired entries (default on).
+    pub fn set_serve_stale(&self, enabled: bool) {
+        self.serve_stale.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn serve_stale_enabled(&self) -> bool {
+        self.serve_stale.load(Ordering::Relaxed)
+    }
+
+    /// How long past expiry an entry may still be served stale (default
+    /// [`DEFAULT_STALE_WINDOW`]). Applies to entries inserted afterwards.
+    pub fn set_stale_window(&self, window: Duration) {
+        self.stale_window_secs
+            .store(window.as_secs(), Ordering::Relaxed);
+    }
+
+    /// Fresh hit, stale hit (serve-stale on and entry within the stale window)
+    /// or miss. Stale hits do not count towards the prefetch hit counter.
+    pub async fn lookup_with_stale(&self, key: &str, request_id: u16) -> CacheLookup {
+        let Some(entry) = self.inner.get(key).await else {
+            return CacheLookup::Miss;
+        };
+        let age = entry.inserted_at.elapsed();
+        if age < entry.ttl {
+            let hits = entry.hits.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            return CacheLookup::Fresh(CacheHit {
+                packet: with_id(entry.raw_packet, request_id),
+                ttl: entry.ttl,
+                remaining: entry.ttl - age,
+                hits,
+            });
+        }
+        if !self.serve_stale_enabled() || age >= entry.retain {
+            return CacheLookup::Miss;
+        }
+        match with_ttl(&entry.raw_packet, STALE_ANSWER_TTL_SECS) {
+            Some(packet) => CacheLookup::Stale(with_id(packet, request_id)),
+            None => CacheLookup::Miss,
+        }
+    }
+
+    /// Drop an entry (e.g. the name no longer exists upstream).
+    pub async fn remove(&self, key: &str) {
+        self.inner.invalidate(key).await;
+    }
+
     /// Look up a cached DNS response and rewrite its 2-byte Transaction ID to match the request.
     pub async fn get(&self, key: &str, request_id: u16) -> Option<Vec<u8>> {
         self.lookup(key, request_id).await.map(|hit| hit.packet)
     }
 
-    /// Like [`get`](Self::get) but also reports TTL bookkeeping and counts the hit.
+    /// Like [`get`](Self::get) but also reports TTL bookkeeping and counts the
+    /// hit. Fresh entries only.
     pub async fn lookup(&self, key: &str, request_id: u16) -> Option<CacheHit> {
-        let entry = self.inner.get(key).await?;
-        let age = entry.inserted_at.elapsed();
-        if age >= entry.ttl {
-            return None;
+        match self.lookup_with_stale(key, request_id).await {
+            CacheLookup::Fresh(hit) => Some(hit),
+            CacheLookup::Stale(_) | CacheLookup::Miss => None,
         }
-        let hits = entry.hits.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        Some(CacheHit {
-            packet: with_id(entry.raw_packet, request_id),
-            ttl: entry.ttl,
-            remaining: entry.ttl - age,
-            hits,
-        })
     }
 
     /// Insert a raw DNS response packet with a clamped TTL (between the
     /// configured minimum, default 5s, and 3600s).
     pub async fn insert(&self, key: String, raw_packet: Vec<u8>, ttl_secs: u32) {
         let min = self.min_ttl_secs.load(Ordering::Relaxed);
-        let clamped_ttl = ttl_secs.clamp(min, MAX_TTL_SECS) as u64;
+        let ttl = Duration::from_secs(ttl_secs.clamp(min, MAX_TTL_SECS) as u64);
+        let retain = if self.serve_stale_enabled() {
+            ttl + Duration::from_secs(self.stale_window_secs.load(Ordering::Relaxed))
+        } else {
+            ttl
+        };
         self.inner
             .insert(
                 key,
                 CachedResponse {
                     raw_packet,
-                    ttl: Duration::from_secs(clamped_ttl),
+                    ttl,
+                    retain,
                     inserted_at: Instant::now(),
                     hits: Arc::new(AtomicU32::new(0)),
                 },
@@ -123,6 +194,28 @@ impl DnsCache {
         self.inner.run_pending_tasks().await;
         self.inner.entry_count()
     }
+}
+
+/// Re-encode `packet` with every record TTL (except EDNS OPT, which hickory
+/// keeps separately) set to `ttl`. `None` if the packet does not parse.
+fn with_ttl(packet: &[u8], ttl: u32) -> Option<Vec<u8>> {
+    let mut msg = Message::from_vec(packet).ok()?;
+    let set = |records: Vec<hickory_proto::rr::Record>| {
+        records
+            .into_iter()
+            .map(|mut r| {
+                r.set_ttl(ttl);
+                r
+            })
+            .collect::<Vec<_>>()
+    };
+    let answers = set(msg.take_answers());
+    let authority = set(msg.take_name_servers());
+    let additional = set(msg.take_additionals());
+    msg.insert_answers(answers);
+    msg.insert_name_servers(authority);
+    msg.insert_additionals(additional);
+    msg.to_vec().ok()
 }
 
 fn with_id(mut packet: Vec<u8>, request_id: u16) -> Vec<u8> {
@@ -227,5 +320,99 @@ mod tests {
         c.insert("k".into(), vec![0, 0], 1).await;
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert!(c.lookup("k", 0).await.is_none());
+    }
+
+    fn a_response(ttl: u32) -> Vec<u8> {
+        use hickory_proto::op::{MessageType, Query};
+        use hickory_proto::rr::{Name, RData, Record, RecordType};
+        let name = Name::from_ascii("stale.example.").unwrap();
+        let mut m = Message::new();
+        m.set_id(0x1111).set_message_type(MessageType::Response);
+        m.add_query(Query::query(name.clone(), RecordType::A));
+        m.add_answer(Record::from_rdata(
+            name.clone(),
+            ttl,
+            RData::A(hickory_proto::rr::rdata::A([1, 2, 3, 4].into())),
+        ));
+        m.add_name_server(Record::from_rdata(
+            name,
+            ttl,
+            RData::A(hickory_proto::rr::rdata::A([5, 6, 7, 8].into())),
+        ));
+        m.to_vec().unwrap()
+    }
+
+    #[tokio::test]
+    async fn expired_entry_is_served_stale_with_30s_ttls() {
+        let c = DnsCache::new(100);
+        c.set_min_ttl(1);
+        c.insert("k".into(), a_response(1), 1).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        let CacheLookup::Stale(pkt) = c.lookup_with_stale("k", 0xABCD).await else {
+            panic!("expected stale hit");
+        };
+        let msg = Message::from_vec(&pkt).unwrap();
+        assert_eq!(msg.id(), 0xABCD);
+        assert_eq!(msg.answers()[0].ttl(), STALE_ANSWER_TTL_SECS);
+        assert_eq!(msg.name_servers()[0].ttl(), STALE_ANSWER_TTL_SECS);
+        assert_eq!(msg.answers()[0].data().unwrap().to_string(), "1.2.3.4");
+        // Fresh-only APIs still treat it as a miss.
+        assert!(c.lookup("k", 0).await.is_none());
+        assert!(c.get("k", 0).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_entries_expire_after_the_stale_window() {
+        let c = DnsCache::new(100);
+        c.set_min_ttl(1);
+        c.set_stale_window(Duration::from_secs(1));
+        c.insert("k".into(), a_response(1), 1).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(matches!(
+            c.lookup_with_stale("k", 0).await,
+            CacheLookup::Stale(_)
+        ));
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(matches!(
+            c.lookup_with_stale("k", 0).await,
+            CacheLookup::Miss
+        ));
+        assert_eq!(c.entry_count().await, 0, "evicted from memory too");
+    }
+
+    #[tokio::test]
+    async fn serve_stale_disabled_means_expired_is_miss_and_not_retained() {
+        let c = DnsCache::new(100);
+        c.set_min_ttl(1);
+        c.set_serve_stale(false);
+        c.insert("k".into(), a_response(1), 1).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(matches!(
+            c.lookup_with_stale("k", 0).await,
+            CacheLookup::Miss
+        ));
+        assert_eq!(c.entry_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn stale_retention_is_bounded_by_capacity() {
+        let c = DnsCache::new(10);
+        c.set_min_ttl(1);
+        for i in 0..200 {
+            c.insert(format!("k{i}"), a_response(1), 1).await;
+        }
+        assert!(c.entry_count().await <= 10);
+    }
+
+    #[tokio::test]
+    async fn remove_drops_entry() {
+        let c = DnsCache::new(100);
+        c.insert("k".into(), a_response(60), 60).await;
+        c.remove("k").await;
+        assert!(matches!(
+            c.lookup_with_stale("k", 0).await,
+            CacheLookup::Miss
+        ));
     }
 }

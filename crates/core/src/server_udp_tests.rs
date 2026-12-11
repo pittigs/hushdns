@@ -327,3 +327,99 @@ async fn at_most_one_prefetch_in_flight_per_key() {
     assert_eq!(up.queries(), 2, "only one refresh for ten in-window hits");
     assert_eq!(ts.server.metrics().prefetches, 1);
 }
+
+/// Server with 1s minimum cache TTL and prefetch off, for serve-stale tests.
+async fn stale_server(up: &FakeUpstream) -> TestServer {
+    TestServer::start_with(resolver(&[up]), |s| {
+        s.cache().set_min_ttl(1);
+        s.set_prefetch(false);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn serve_stale_answers_immediately_and_survives_upstream_outage() {
+    let up = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 1)).await;
+    let ts = stale_server(&up).await;
+
+    ts.query("stale.example.", 1).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await; // expired
+    up.set_behavior(Behavior::Silent); // upstream outage
+
+    let t0 = std::time::Instant::now();
+    let resp = ts.query("stale.example.", 2).await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(250),
+        "stale answer must not wait for the (300ms) upstream timeout"
+    );
+    assert_eq!(resp.id(), 2);
+    assert_eq!(resp.response_code(), ResponseCode::NoError);
+    assert_eq!(first_a(&resp).as_deref(), Some("1.1.1.1"));
+    assert_eq!(resp.answers()[0].ttl(), 30, "RFC 8767 stale TTL");
+
+    // The background refresh hits the dead upstream and fails...
+    assert!(wait_until(Duration::from_secs(2), || up.queries() == 2).await);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // ...so the stale answer keeps being served.
+    let again = ts.query("stale.example.", 3).await;
+    assert_eq!(first_a(&again).as_deref(), Some("1.1.1.1"));
+
+    let m = ts.server.metrics();
+    assert_eq!(m.stale_served, 2);
+    assert_eq!(m.cached, 2);
+    assert_eq!(m.errors, 0);
+}
+
+#[tokio::test]
+async fn serve_stale_refreshes_entry_in_background() {
+    let up = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 1)).await;
+    let ts = stale_server(&up).await;
+
+    ts.query("moved.example.", 1).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    up.set_behavior(Behavior::answer([2, 2, 2, 2], 60));
+
+    let stale = ts.query("moved.example.", 2).await;
+    assert_eq!(first_a(&stale).as_deref(), Some("1.1.1.1"));
+    assert!(wait_until(Duration::from_secs(2), || up.queries() == 2).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let fresh = ts.query("moved.example.", 3).await;
+    assert_eq!(first_a(&fresh).as_deref(), Some("2.2.2.2"));
+    assert_eq!(fresh.answers()[0].ttl(), 60);
+    assert_eq!(up.queries(), 2);
+    assert_eq!(ts.server.metrics().stale_served, 1);
+}
+
+#[tokio::test]
+async fn serve_stale_disabled_goes_to_upstream() {
+    let up = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 1)).await;
+    let ts = stale_server(&up).await;
+    ts.server.set_serve_stale(false);
+
+    ts.query("nostale.example.", 1).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    up.set_behavior(Behavior::Silent);
+
+    let resp = ts.query("nostale.example.", 2).await;
+    assert_eq!(resp.response_code(), ResponseCode::ServFail);
+    assert_eq!(ts.server.metrics().stale_served, 0);
+}
+
+#[tokio::test]
+async fn nxdomain_on_refresh_drops_stale_entry() {
+    let up = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 1)).await;
+    let ts = stale_server(&up).await;
+
+    ts.query("gone.example.", 1).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    up.set_behavior(Behavior::Rcode(ResponseCode::NXDomain));
+
+    ts.query("gone.example.", 2).await; // stale + refresh -> NXDOMAIN
+    assert!(wait_until(Duration::from_secs(2), || up.queries() == 2).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let resp = ts.query("gone.example.", 3).await;
+    assert_eq!(resp.response_code(), ResponseCode::NXDomain);
+    assert_eq!(up.queries(), 3);
+}
