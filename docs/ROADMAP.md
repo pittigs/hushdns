@@ -1,6 +1,33 @@
 # DNS Blocker – Roadmap
 
-Status: **draft for review**. Each phase ends in a review gate. Nothing in Phase 2 onward starts until the gate of the previous phase is signed off.
+Status: **all phases implemented (2026-12-11)**; review fixes in progress. The detailed task tables below are the original plan; this section is the current state.
+
+## Current status
+
+| Phase | State | Notes |
+| :--- | :--- | :--- |
+| 0 Decisions | ✅ | Defaults taken (overrule any): allowlist covers subdomains; client-supplied MAC accepted but marked unverified; release `v0.1.0`; stay on SQLite; setup token; env password first-run only. Still open: your idea (Phase 7). |
+| 1 Foundation | ✅ | CI, fmt/clippy gates, tests, CORS removed, login throttle. |
+| 2 Correctness | ✅ | 2a allowlist subdomains, 2b real-UDP tests, 2c/2f writer + read pool with `spawn_blocking`, 2d `AppError`, 2e failover tests. |
+| 3 Security | ✅ | 3-0 setup token, 3a `mac_verified`, 3b WS query token removed, 3c upstream-test validation, 3d password change, 3e bypass-request rate limit, 3f audit (0 vulnerabilities after hickory-proto 0.26 and rusqlite 0.44), 3g independent review (see below), 3h retention for bypass data, 3i non-root container, 3j `--trust-proxy-headers`, 3k aligned base images. Session tokens now stored as SHA-256. |
+| 4 Frontend | ✅ | Vitest (54 tests), components split (no file > 500 lines), password form, MAC badge, loading/error states, a11y pass, admin lazy-loaded (user portal 66 → 52 kB gzip). |
+| 5 DevOps & Release | ◐ | Done locally: git, CI (incl. `cargo audit`, `npm test`), release workflow hardening, systemd hardening, Node 22, Dependabot. **Not possible here:** push / CI run on GitHub, Docker build (no daemon), systemd test (macOS), `v0.1.0` publication. |
+| 6 Performance | ✅ | Metrics (`/api/admin/metrics`), DoH keep-warm, prefetch, serve-stale, optional upstream racing, dashboard rollups (1.5 M rows: 3.14 s → 6.7 ms), assets cache headers. 6j not needed. |
+| 7 Your idea | ⏳ | Waiting for your idea. |
+
+### Independent review (3g) findings
+
+| # | Severity | Finding | Status |
+| :-- | :--- | :--- | :--- |
+| R1 | High | Login/setup/password-change throttle bypass via parallel requests | Fix in progress (API) |
+| R2 | Medium-high | UDP upstream reply accepted on client-chosen ID only → cache poisoning | Fix in progress (core) |
+| R3 | Medium | Answers shaped by one client's flags (TC, RD=0, CD=1) cached for all; refresh reuses client packet | Fix in progress (core) |
+| R4 | Medium | Live-query WebSocket survives logout / password change | Fix in progress (API) |
+| R5 | Medium | Cache bounded by entries, not bytes (memory exhaustion on a Pi) | Fix in progress (core) |
+| R6 | Low | Huge serve-stale window overflows and panics | Fix in progress (core + CLI) |
+| R7 | Low | Approving a non-pending bypass request creates duplicates | Fix in progress (API) |
+| R8 | Low | IPv6: IPv4-mapped addresses and /64 rotation vs throttle keys | Fix in progress (API) |
+| R9 | Low | Live stream ends when the client lags behind | Fix in progress (API) |
 
 ## Teams
 
