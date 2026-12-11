@@ -19,15 +19,15 @@ Status: **all phases implemented (2026-12-11)**; review fixes in progress. The d
 
 | # | Severity | Finding | Status |
 | :-- | :--- | :--- | :--- |
-| R1 | High | Login/setup/password-change throttle bypass via parallel requests | Fix in progress (API) |
+| R1 | High | Login/setup/password-change throttle bypass via parallel requests | ✅ Fixed: atomic `try_acquire` counts attempts before the password check (50 parallel logins → 5×401, 45×429) |
 | R2 | Medium-high | UDP upstream reply accepted on client-chosen ID only → cache poisoning | Fix in progress (core) |
 | R3 | Medium | Answers shaped by one client's flags (TC, RD=0, CD=1) cached for all; refresh reuses client packet | Fix in progress (core) |
-| R4 | Medium | Live-query WebSocket survives logout / password change | Fix in progress (API) |
+| R4 | Medium | Live-query WebSocket survives logout / password change | ✅ Fixed: session re-checked every 30 s, socket closed (1008) when revoked |
 | R5 | Medium | Cache bounded by entries, not bytes (memory exhaustion on a Pi) | Fix in progress (core) |
-| R6 | Low | Huge serve-stale window overflows and panics | Fix in progress (core + CLI) |
-| R7 | Low | Approving a non-pending bypass request creates duplicates | Fix in progress (API) |
-| R8 | Low | IPv6: IPv4-mapped addresses and /64 rotation vs throttle keys | Fix in progress (API) |
-| R9 | Low | Live stream ends when the client lags behind | Fix in progress (API) |
+| R6 | Low | Huge serve-stale window overflows and panics | CLI cap (7 days) ✅; core clamp in progress |
+| R7 | Low | Approving a non-pending bypass request creates duplicates | ✅ Fixed: approve/reject only on pending requests, else 409; UI explains and reloads |
+| R8 | Low | IPv6: IPv4-mapped addresses and /64 rotation vs throttle keys | ✅ Fixed: canonical IPv4 for mapped addresses; IPv6 throttle keys grouped by /64 |
+| R9 | Low | Live stream ends when the client lags behind | ✅ Fixed: lagging stream skips ahead instead of disconnecting |
 
 ## Teams
 

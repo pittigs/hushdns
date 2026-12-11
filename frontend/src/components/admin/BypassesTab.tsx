@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Check, Clock, Trash2, X } from 'lucide-react';
-import { api, BypassRequest, ClientBypass, KnownClient } from '../../api';
+import { api, BypassRequest, ClientBypass, HttpError, KnownClient } from '../../api';
 import { formatRemaining } from '../UserPortal';
 import DirectBypassForm from './DirectBypassForm';
 import type { AdminTabContext } from './types';
@@ -32,6 +32,15 @@ export default function BypassesTab({
   const pendingRequests = bypassRequests.filter((r) => r.status === 'pending');
   const decidedRequests = bypassRequests.filter((r) => r.status !== 'pending');
 
+  // 409: the request was already approved/rejected (another tab, a double click).
+  // Say so plainly and reload, so the list shows the real state.
+  const handleAlreadyDecided = async (e: unknown, req: BypassRequest): Promise<boolean> => {
+    if (!(e instanceof HttpError) || e.status !== 409) return false;
+    await onChanged();
+    showToast(`Anfrage #${req.id} wurde bereits bearbeitet. Liste aktualisiert.`);
+    return true;
+  };
+
   const handleApproveRequest = async (req: BypassRequest) => {
     const mins = approveDurations[req.id] ?? req.duration_minutes;
     try {
@@ -39,6 +48,7 @@ export default function BypassesTab({
       await onChanged();
       showToast(`Anfrage #${req.id} für ${mins} Min genehmigt`);
     } catch (e) {
+      if (await handleAlreadyDecided(e, req)) return;
       reportError(e, 'Anfrage konnte nicht genehmigt werden.');
     }
   };
@@ -49,6 +59,7 @@ export default function BypassesTab({
       await onChanged();
       showToast(`Anfrage #${req.id} abgelehnt`);
     } catch (e) {
+      if (await handleAlreadyDecided(e, req)) return;
       reportError(e, 'Anfrage konnte nicht abgelehnt werden.');
     }
   };

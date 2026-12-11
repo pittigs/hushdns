@@ -210,3 +210,28 @@ describe('Accessibility', () => {
     }
   );
 });
+
+describe('Bypass requests – already decided', () => {
+  it('explains a 409 and reloads the list instead of showing a generic error', async () => {
+    const fetchMock = installAdminMocks({
+      'POST /api/admin/bypass-requests/7/approve': { status: 409, body: '' },
+    });
+    const { user } = renderPanel();
+    await screen.findByText('DNS-Anfragen gesamt');
+    await openTab(user, /Freigaben/);
+    await screen.findByText('192.168.1.50');
+    const listCallsBefore = fetchMock.mock.calls.filter(
+      ([url]) => String(url).split('?')[0] === '/api/admin/bypass-requests'
+    ).length;
+
+    await user.click(screen.getByRole('button', { name: /Genehmigen/ }));
+
+    expect(
+      await screen.findByText('Anfrage #7 wurde bereits bearbeitet. Liste aktualisiert.')
+    ).toBeInTheDocument();
+    const listCallsAfter = fetchMock.mock.calls.filter(
+      ([url]) => String(url).split('?')[0] === '/api/admin/bypass-requests'
+    ).length;
+    expect(listCallsAfter).toBeGreaterThan(listCallsBefore);
+  });
+});
