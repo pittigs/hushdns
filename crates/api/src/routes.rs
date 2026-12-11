@@ -1455,7 +1455,8 @@ enum StreamEnd {
 }
 
 /// Forward query events to `sink` until the session stops being valid, the
-/// channel closes or the client goes away.
+/// channel closes or the client goes away. A slow client that lags behind
+/// the broadcast buffer skips the missed events instead of disconnecting.
 async fn stream_query_events<S, V, Fut>(
     sink: &mut S,
     mut rx: tokio::sync::broadcast::Receiver<dns_blocker_core::server::QueryEvent>,
@@ -1467,6 +1468,7 @@ where
     V: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
+    use tokio::sync::broadcast::error::RecvError;
     let mut recheck =
         tokio::time::interval_at(tokio::time::Instant::now() + recheck_every, recheck_every);
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1485,8 +1487,10 @@ where
                         }
                     }
                 }
-                // Lagging behind the buffer ends the stream, like a close.
-                Err(_) => return StreamEnd::ChannelClosed,
+                Err(RecvError::Lagged(n)) => {
+                    tracing::debug!("Live stream client lagged; skipped {n} query events");
+                }
+                Err(RecvError::Closed) => return StreamEnd::ChannelClosed,
             },
         }
     }
@@ -2379,6 +2383,19 @@ mod tests {
         }
     }
 
+    fn query_event(domain: &str) -> QueryEvent {
+        QueryEvent {
+            timestamp: Utc::now(),
+            client_ip: "192.168.1.10".into(),
+            client_mac: None,
+            domain: domain.into(),
+            query_type: "A".into(),
+            status: QueryStatus::Forwarded,
+            upstream: None,
+            latency_ms: 1.0,
+        }
+    }
+
     #[tokio::test]
     async fn test_session_is_valid_follows_revocation() {
         let (state, token) = test_app_state();
@@ -2409,6 +2426,22 @@ mod tests {
             .expect("stream should end after revocation")
             .unwrap();
         assert_eq!(end, StreamEnd::SessionInvalid);
+    }
+
+    #[tokio::test]
+    async fn test_live_stream_survives_lag() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<QueryEvent>(2);
+        // Overflow the buffer before the consumer reads: it lags by 2
+        for i in 0..4 {
+            tx.send(query_event(&format!("d{i}.example"))).unwrap();
+        }
+        drop(tx);
+        let mut sink = VecSink::default();
+        let end = stream_query_events(&mut sink, rx, WS_SESSION_RECHECK, || async { true }).await;
+        assert_eq!(end, StreamEnd::ChannelClosed);
+        // The two newest events still arrive after the lag
+        assert_eq!(sink.0.len(), 2);
+        assert!(sink.0[1].contains("d3.example"));
     }
 
     fn setup_request(body: &str) -> Request<Body> {
