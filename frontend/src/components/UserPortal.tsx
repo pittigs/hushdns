@@ -103,8 +103,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
 
   const hasActiveBypass = Boolean(
     me?.active_bypass &&
-      (!me.active_bypass.expires_at ||
-        new Date(me.active_bypass.expires_at).getTime() > nowMs)
+    (!me.active_bypass.expires_at || new Date(me.active_bypass.expires_at).getTime() > nowMs)
   );
 
   return (
@@ -122,9 +121,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
                   Nutzer-Portal
                 </span>
               </div>
-              <p className="text-xs text-slate-400">
-                Gerätestatus & temporäre Blocklist-Ausnahme
-              </p>
+              <p className="text-xs text-slate-400">Gerätestatus & temporäre Blocklist-Ausnahme</p>
             </div>
           </div>
 
@@ -191,7 +188,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
                 <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
                   Erkannte MAC-Adresse
                 </span>
-                <Wifi className="h-3.5 w-3.5 text-slate-500" />
+                <Wifi className="h-3.5 w-3.5 text-slate-400" />
               </div>
               {me?.client_mac ? (
                 <div className="mt-1.5 font-mono text-lg font-semibold text-emerald-300">
@@ -218,9 +215,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
 
         {/* Bypass Request Form */}
         <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
-          <h2 className="text-base font-semibold text-slate-100">
-            Temporäre Ausnahme anfragen
-          </h2>
+          <h2 className="text-base font-semibold text-slate-100">Temporäre Ausnahme anfragen</h2>
           <p className="mt-1 text-xs text-slate-400">
             Falls eine benötigte Seite oder App blockiert wird, kannst du beim Administrator eine
             zeitlich begrenzte Freigabe für deine IP- und MAC-Adresse anfordern.
@@ -228,7 +223,10 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
 
           <form onSubmit={handleSubmit} className="mt-5 space-y-4">
             <div>
-              <label className="mb-2 block text-xs font-medium uppercase tracking-wider text-slate-400">
+              <label
+                htmlFor="portal-duration"
+                className="mb-2 block text-xs font-medium uppercase tracking-wider text-slate-400"
+              >
                 Gewünschte Dauer (Minuten)
               </label>
               <div className="flex flex-wrap items-center gap-2">
@@ -237,6 +235,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
                     key={mins}
                     type="button"
                     onClick={() => setDuration(mins)}
+                    aria-pressed={duration === mins}
                     className={`rounded-lg px-3.5 py-2 text-sm font-medium transition ${
                       duration === mins
                         ? 'bg-emerald-500 text-slate-950'
@@ -248,6 +247,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
                 ))}
                 <div className="flex items-center gap-2">
                   <input
+                    id="portal-duration"
                     type="number"
                     min={1}
                     max={1440}
@@ -262,10 +262,14 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-400">
+                <label
+                  htmlFor="portal-device-name"
+                  className="mb-1.5 block text-xs font-medium text-slate-400"
+                >
                   Gerätename (optional)
                 </label>
                 <input
+                  id="portal-device-name"
                   type="text"
                   value={deviceName}
                   onChange={(e) => setDeviceName(e.target.value)}
@@ -275,10 +279,14 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
               </div>
 
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-400">
+                <label
+                  htmlFor="portal-mac"
+                  className="mb-1.5 block text-xs font-medium text-slate-400"
+                >
                   MAC-Adresse {me?.client_mac ? '(automatisch erkannt)' : '(optional)'}
                 </label>
                 <input
+                  id="portal-mac"
                   type="text"
                   value={me?.client_mac ?? manualMac}
                   onChange={(e) => setManualMac(e.target.value)}
@@ -294,10 +302,14 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-400">
+              <label
+                htmlFor="portal-reason"
+                className="mb-1.5 block text-xs font-medium text-slate-400"
+              >
                 Grund / Beschreibung (optional)
               </label>
               <input
+                id="portal-reason"
                 type="text"
                 value={reason}
                 onChange={(e) => setReason(e.target.value)}
@@ -307,7 +319,10 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
             </div>
 
             {error && (
-              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300">
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300"
+              >
                 {error}
               </div>
             )}
@@ -327,7 +342,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
         <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6">
           <h2 className="mb-3 text-base font-semibold text-slate-100">Meine Anfragen</h2>
           {!me || me.recent_requests.length === 0 ? (
-            <p className="py-4 text-sm text-slate-500">
+            <p className="py-4 text-sm text-slate-400">
               Noch keine Ausnahme-Anfragen von diesem Gerät gesendet.
             </p>
           ) : (
@@ -348,9 +363,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
                         </span>
                       )}
                       {req.client_mac && (
-                        <span className="font-mono text-xs text-slate-400">
-                          {req.client_mac}
-                        </span>
+                        <span className="font-mono text-xs text-slate-400">{req.client_mac}</span>
                       )}
                     </div>
                     <p className="mt-0.5 text-xs text-slate-400">

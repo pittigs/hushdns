@@ -102,6 +102,11 @@ export interface BypassRequest {
   id: number;
   client_ip: string;
   client_mac: string | null;
+  /**
+   * true = MAC was resolved from the server's ARP table, false = typed in by the client.
+   * Missing on older servers: treat as unknown.
+   */
+  mac_verified?: boolean;
   device_name: string | null;
   reason: string | null;
   duration_minutes: number;
@@ -164,10 +169,7 @@ export const api = {
     return apiFetch('/api/auth/status');
   },
 
-  setupAdmin(
-    password: string,
-    setupToken: string
-  ): Promise<{ ok: boolean; message: string }> {
+  setupAdmin(password: string, setupToken: string): Promise<{ ok: boolean; message: string }> {
     return apiFetch('/api/auth/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -185,6 +187,21 @@ export const api = {
 
   logoutAdmin(): Promise<{ ok: boolean; message: string }> {
     return apiFetch('/api/auth/logout', { method: 'POST' });
+  },
+
+  /**
+   * Change the admin password. 403 = wrong current password, 400 = new password
+   * too short, 429 = too many attempts. The server rotates the session cookie on success.
+   */
+  changeAdminPassword(
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{ ok: boolean; message: string }> {
+    return apiFetch('/api/admin/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    });
   },
 
   // Public User Portal

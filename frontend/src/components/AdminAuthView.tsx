@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Shield, Lock, ArrowLeft, KeyRound } from 'lucide-react';
-import { api, HttpError } from '../api';
+import { api, HttpError, UnauthorizedError } from '../api';
+import { describeApiError } from '../errors';
 
 interface AdminAuthViewProps {
   configured: boolean;
@@ -51,17 +52,17 @@ export default function AdminAuthView({
       if (status === 429) {
         setError('Zu viele Fehlversuche. Bitte in 15 Minuten erneut versuchen.');
       } else if (configured) {
-        setError('Falsches Admin-Passwort. Bitte erneut versuchen.');
+        setError(
+          err instanceof UnauthorizedError || status === 403
+            ? 'Falsches Admin-Passwort. Bitte erneut versuchen.'
+            : describeApiError(err, 'Anmeldung fehlgeschlagen.')
+        );
       } else if (status === 403) {
         setError('Ungültiger Einrichtungs-Token. Bitte den Token aus dem Server-Log prüfen.');
       } else if (status === 409) {
         setError('Das Admin-Passwort wurde bereits eingerichtet. Bitte neu laden und anmelden.');
       } else {
-        setError(
-          err instanceof Error && err.message
-            ? err.message
-            : 'Passwort konnte nicht eingerichtet werden.'
-        );
+        setError(describeApiError(err, 'Passwort konnte nicht eingerichtet werden.'));
       }
     } finally {
       setLoading(false);
@@ -108,17 +109,21 @@ export default function AdminAuthView({
                 placeholder="Token aus dem Server-Log…"
                 className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2.5 font-mono text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
               />
-              <p className="mt-1.5 text-xs text-slate-500">
+              <p className="mt-1.5 text-xs text-slate-400">
                 Steht beim Start im Log, z. B. <code>journalctl -u dns-blocker</code> oder{' '}
                 <code>docker logs dns-blocker</code>.
               </p>
             </div>
           )}
           <div>
-            <label className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-slate-400">
+            <label
+              htmlFor="admin-password"
+              className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-slate-400"
+            >
               Admin-Passwort
             </label>
             <input
+              id="admin-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -131,10 +136,14 @@ export default function AdminAuthView({
 
           {!configured && (
             <div>
-              <label className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-slate-400">
+              <label
+                htmlFor="admin-password-confirm"
+                className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-slate-400"
+              >
                 Passwort bestätigen
               </label>
               <input
+                id="admin-password-confirm"
                 type="password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
@@ -146,7 +155,10 @@ export default function AdminAuthView({
           )}
 
           {error && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300">
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300"
+            >
               {error}
             </div>
           )}
@@ -157,11 +169,7 @@ export default function AdminAuthView({
             className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
           >
             <Shield className="h-4 w-4" />
-            {loading
-              ? 'Bitte warten…'
-              : configured
-                ? 'Anmelden'
-                : 'Passwort speichern & öffnen'}
+            {loading ? 'Bitte warten…' : configured ? 'Anmelden' : 'Passwort speichern & öffnen'}
           </button>
         </form>
 

@@ -5,3 +5,9 @@
 :root {
   color-scheme: dark;
 }
+
+/* Visible keyboard focus for every interactive element (inputs additionally change border colour). */
+:focus-visible {
+  outline: 2px solid theme('colors.emerald.400');
+  outline-offset: 2px;
+}
