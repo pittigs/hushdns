@@ -18,11 +18,11 @@ export const label = 'mb-1 block text-sm text-muted';
 const btnBase =
   'inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50';
 
-export const btnPrimary = `${btnBase} bg-brand px-3.5 py-2 text-sm text-brand-contrast hover:bg-brand/90`;
+export const btnPrimary = `${btnBase} border border-transparent bg-brand px-3.5 py-2 text-sm text-brand-contrast hover:bg-brand/90`;
 export const btnSecondary = `${btnBase} border border-line bg-surface px-3.5 py-2 text-sm text-ink hover:bg-paper`;
 export const btnDanger = `${btnBase} border border-danger/40 bg-surface px-3.5 py-2 text-sm text-danger hover:bg-danger/5`;
 /** Small variants for table rows / inline actions. */
-export const btnPrimarySm = `${btnBase} bg-brand px-2.5 py-1 text-sm text-brand-contrast hover:bg-brand/90`;
+export const btnPrimarySm = `${btnBase} border border-transparent bg-brand px-2.5 py-1 text-sm text-brand-contrast hover:bg-brand/90`;
 export const btnSecondarySm = `${btnBase} border border-line bg-surface px-2.5 py-1 text-sm text-ink hover:bg-paper`;
 export const btnDangerSm = `${btnBase} border border-danger/40 bg-surface px-2.5 py-1 text-sm text-danger hover:bg-danger/5`;
 /** Square icon-only button (needs aria-label). */

@@ -39,7 +39,7 @@ export default function DashboardTab({ stats }: { stats: DashboardStats }) {
 
       {/* 24h activity & query distribution */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        <section className={`${panel} p-4 lg:col-span-8`} aria-labelledby="timeline-heading">
+        <section className={`${panel} flex flex-col p-4 lg:col-span-8`} aria-labelledby="timeline-heading">
           <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
             <h2 id="timeline-heading" className="text-base font-semibold text-ink">
               Aktivität (Letzte 24 Stunden, UTC)
@@ -101,7 +101,7 @@ function TimelineChart({ timeline }: { timeline: DashboardStats['timeline'] }) {
   const total = timeline.reduce((n, b) => n + b.total, 0);
   const blocked = timeline.reduce((n, b) => n + b.blocked, 0);
   return (
-    <div className="relative">
+    <div className="relative flex min-h-[12rem] flex-1 flex-col">
       {/* Recessive y-axis gridlines */}
       <div
         aria-hidden="true"
@@ -120,7 +120,7 @@ function TimelineChart({ timeline }: { timeline: DashboardStats['timeline'] }) {
       <div
         role="img"
         aria-label={`Anfragen pro Stunde: ${formatCount(total)} gesamt, ${formatCount(blocked)} blockiert`}
-        className="ml-12 flex h-44 items-end gap-[3px] pt-2"
+        className="relative ml-12 flex flex-1 items-stretch gap-[3px] pt-2"
       >
         {timeline.map((bucket, idx) => {
           const totalH = bucket.total > 0 ? Math.max((bucket.total / maxVal) * 100, 4) : 1;
@@ -134,7 +134,7 @@ function TimelineChart({ timeline }: { timeline: DashboardStats['timeline'] }) {
               className="flex flex-1 flex-col items-center gap-1.5"
               title={`${label} UTC: ${formatCount(bucket.total)} gesamt, ${formatCount(bucket.blocked)} blockiert`}
             >
-              <div className="flex h-36 w-full items-end justify-center">
+              <div className="flex w-full flex-1 items-end justify-center">
                 {bucket.total > 0 ? (
                   <div
                     className="flex w-full max-w-[18px] flex-col justify-end gap-[2px]"

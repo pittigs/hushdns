@@ -145,7 +145,8 @@ export default function DirectBypassForm({
                   aria-pressed={bypassMode !== 'permanent' && bypassDuration === m}
                   className={chip(bypassMode !== 'permanent' && bypassDuration === m)}
                 >
-                  <span className="font-mono tabular-nums">{m}</span>&nbsp;Min
+                  <span className="font-mono tabular-nums">{m}</span>{' '}
+                  Min
                 </button>
               ))}
               <div className="flex items-center gap-1.5">
@@ -162,7 +163,7 @@ export default function DirectBypassForm({
                     setBypassMode('custom');
                     setBypassDuration(Number(e.target.value));
                   }}
-                  className={`${input} w-24 py-1.5 font-mono tabular-nums`}
+                  className={`${input} h-[34px] w-24 py-0 font-mono tabular-nums`}
                 />
                 <span className="text-sm text-muted">Min</span>
               </div>

@@ -158,7 +158,7 @@ export default function BypassesTab({
                             [req.id]: Number(e.target.value),
                           }))
                         }
-                        className={`${input} w-20 py-1 font-mono tabular-nums`}
+                        className={`${input} h-[30px] w-20 py-0 font-mono tabular-nums`}
                       />
                       <span className="text-sm text-muted">Min</span>
                     </div>

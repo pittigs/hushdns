@@ -219,7 +219,8 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
                     aria-pressed={duration === mins}
                     className={chip(duration === mins)}
                   >
-                    <span className="font-mono tabular-nums">{mins}</span>&nbsp;Min
+                    <span className="font-mono tabular-nums">{mins}</span>{' '}
+                  Min
                   </button>
                 ))}
                 <div className="flex items-center gap-2">
@@ -230,7 +231,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
                     max={1440}
                     value={duration}
                     onChange={(e) => setDuration(Number(e.target.value))}
-                    className={`${input} w-24 font-mono tabular-nums`}
+                    className={`${input} h-[34px] w-24 py-0 font-mono tabular-nums`}
                   />
                   <span className="text-sm text-muted">Min (max. 1440)</span>
                 </div>
