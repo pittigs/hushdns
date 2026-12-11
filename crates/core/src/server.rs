@@ -8,8 +8,8 @@ use crate::upstream::UpstreamResolver;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
-use hickory_proto::op::{Message, MessageType, ResponseCode};
-use hickory_proto::rr::{RData, Record, RecordType};
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{DNSClass, RData, Record, RecordType};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -97,7 +97,82 @@ impl Drop for RefreshGuard {
     }
 }
 
-/// Send `packet` upstream, record latency, and cache NOERROR replies under `key`.
+/// TTL for negative answers (NODATA) whose authority section has no SOA.
+pub const DEFAULT_NEGATIVE_TTL_SECS: u32 = 60;
+/// EDNS UDP payload size advertised by background refresh queries
+/// (DNS Flag Day 2020 recommendation; avoids IP fragmentation).
+pub const REFRESH_EDNS_PAYLOAD: u16 = 1232;
+
+/// Whether a client query may be answered from, and its reply stored in, the
+/// shared cache. The cache is keyed by name and type only, so anything that
+/// shapes the answer differently is excluded: non-IN classes, RD=0 (client
+/// does not want recursion) and CD=1 (client wants unvalidated data). Such
+/// queries are forwarded as-is and never touch the cache.
+fn is_cacheable_query(request: &Message) -> bool {
+    request.metadata.op_code == OpCode::Query
+        && request.metadata.recursion_desired
+        && !request.metadata.checking_disabled
+        && matches!(request.queries.as_slice(), [q] if q.query_class() == DNSClass::IN)
+}
+
+/// What to do with the cache entry for a forwarded reply.
+#[derive(Debug, PartialEq, Eq)]
+enum CacheAction {
+    /// Store the reply for this many seconds (clamped by the cache).
+    Insert(u32),
+    /// The name is gone: drop any stale answer.
+    Remove,
+    /// Leave the cache alone.
+    Skip,
+}
+
+fn cache_action(resp: &Message) -> CacheAction {
+    // A truncated reply is only good for telling *this* client to retry
+    // over TCP; serving it to everyone would break larger answers.
+    if resp.metadata.truncation || resp.metadata.message_type != MessageType::Response {
+        return CacheAction::Skip;
+    }
+    match resp.metadata.response_code {
+        ResponseCode::NoError => match resp.answers.iter().map(|r| r.ttl).min() {
+            Some(ttl) => CacheAction::Insert(ttl),
+            // NODATA
+            None => CacheAction::Insert(negative_ttl(resp).unwrap_or(DEFAULT_NEGATIVE_TTL_SECS)),
+        },
+        ResponseCode::NXDomain => {
+            negative_ttl(resp).map_or(CacheAction::Remove, CacheAction::Insert)
+        }
+        _ => CacheAction::Skip,
+    }
+}
+
+/// RFC 2308 negative-caching TTL: min(SOA record TTL, SOA MINIMUM) from the
+/// authority section, if a SOA is present.
+fn negative_ttl(resp: &Message) -> Option<u32> {
+    resp.authorities.iter().find_map(|r| match &r.data {
+        RData::SOA(soa) => Some(r.ttl.min(soa.minimum)),
+        _ => None,
+    })
+}
+
+/// Query used for background refreshes (prefetch / serve-stale). Built from
+/// the cached question only, never from the triggering client's packet, so a
+/// client's flags or EDNS options cannot shape what gets cached for everyone:
+/// fresh random ID, RD=1, CD=0, class IN, plain EDNS(0) without DO/options.
+fn refresh_query(question: &Query) -> Option<Vec<u8>> {
+    let mut msg = Message::query();
+    msg.metadata.recursion_desired = true;
+    msg.metadata.checking_disabled = false;
+    let mut q = Query::query(question.name().to_lowercase(), question.query_type());
+    q.set_query_class(DNSClass::IN);
+    msg.add_query(q);
+    let mut edns = Edns::new();
+    edns.set_max_payload(REFRESH_EDNS_PAYLOAD);
+    msg.set_edns(edns);
+    msg.to_vec().ok()
+}
+
+/// Send `packet` upstream, record latency, and (if `cacheable`) update the
+/// cache entry under `key` per [`cache_action`].
 async fn forward_and_cache(
     upstream: &UpstreamResolver,
     cache: &DnsCache,
@@ -105,6 +180,7 @@ async fn forward_and_cache(
     key: String,
     packet: &[u8],
     race: bool,
+    cacheable: bool,
 ) -> Result<(Vec<u8>, String)> {
     let upstream_start = Instant::now();
     let (resp_bytes, upstream_name) = if race {
@@ -114,19 +190,13 @@ async fn forward_and_cache(
     };
     metrics.record_upstream_latency(upstream_start.elapsed());
 
-    // Extract minimum TTL from answer records for caching
-    if let Ok(parsed_resp) = Message::from_vec(&resp_bytes) {
-        if parsed_resp.metadata.response_code == ResponseCode::NXDomain {
-            // The name is gone: don't keep serving a stale answer for it.
-            cache.remove(&key).await;
-        } else if parsed_resp.metadata.response_code == ResponseCode::NoError {
-            let min_ttl = parsed_resp
-                .answers
-                .iter()
-                .map(|r| r.ttl)
-                .min()
-                .unwrap_or(60);
-            cache.insert(key, resp_bytes.clone(), min_ttl).await;
+    if cacheable {
+        if let Ok(parsed_resp) = Message::from_vec(&resp_bytes) {
+            match cache_action(&parsed_resp) {
+                CacheAction::Insert(ttl) => cache.insert(key, resp_bytes.clone(), ttl).await,
+                CacheAction::Remove => cache.remove(&key).await,
+                CacheAction::Skip => {}
+            }
         }
     }
     Ok((resp_bytes, upstream_name))
@@ -215,7 +285,10 @@ impl DnsServer {
 
     /// Start a background upstream refresh for `key` unless one is already in
     /// flight. Returns whether a refresh was started.
-    fn spawn_refresh(&self, key: &str, packet: &[u8]) -> bool {
+    fn spawn_refresh(&self, key: &str, question: &Query) -> bool {
+        let Some(packet) = refresh_query(question) else {
+            return false;
+        };
         if !self.refreshing.lock().insert(key.to_string()) {
             return false;
         }
@@ -226,12 +299,11 @@ impl DnsServer {
         let upstream = self.upstream.load_full();
         let cache = self.cache.clone();
         let metrics = self.metrics.clone();
-        let packet = packet.to_vec();
         let race = self.race_upstreams_enabled();
         tokio::spawn(async move {
             let key = guard.key.clone();
-            if let Err(e) = forward_and_cache(&upstream, &cache, &metrics, key, &packet, race).await
-            {
+            let refresh = forward_and_cache(&upstream, &cache, &metrics, key, &packet, race, true);
+            if let Err(e) = refresh.await {
                 debug!("Background refresh of {} failed: {}", guard.key, e);
             }
             drop(guard);
@@ -429,13 +501,17 @@ impl DnsServer {
 
         // 2. Check In-Memory TTL Cache
         let cache_key = format!("{}:{}", domain.to_ascii_lowercase(), qtype_str);
-        let cached = match self
-            .cache
-            .lookup_with_stale(&cache_key, request.metadata.id)
-            .await
-        {
+        let cacheable = is_cacheable_query(&request);
+        let lookup = if cacheable {
+            self.cache
+                .lookup_with_stale(&cache_key, request.metadata.id)
+                .await
+        } else {
+            CacheLookup::Miss
+        };
+        let cached = match lookup {
             CacheLookup::Fresh(hit) => {
-                if self.should_prefetch(&hit) && self.spawn_refresh(&cache_key, packet) {
+                if self.should_prefetch(&hit) && self.spawn_refresh(&cache_key, query) {
                     bump(&self.metrics.prefetches);
                     debug!("PREFETCH {} ({})", domain, qtype_str);
                 }
@@ -444,7 +520,7 @@ impl DnsServer {
             CacheLookup::Stale(stale) => {
                 // RFC 8767: answer now, refresh in the background.
                 bump(&self.metrics.stale_served);
-                self.spawn_refresh(&cache_key, packet);
+                self.spawn_refresh(&cache_key, query);
                 Some((stale, "cache-stale"))
             }
             CacheLookup::Miss => None,
@@ -490,6 +566,7 @@ impl DnsServer {
             cache_key,
             packet,
             race,
+            cacheable,
         )
         .await
         {
