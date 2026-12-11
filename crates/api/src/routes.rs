@@ -212,6 +212,7 @@ struct TestUpstreamResponse {
 // user's browser.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/api/health", get(health))
         // Auth routes
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/setup", post(auth_setup))
@@ -362,6 +363,56 @@ fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr, trust_proxy_headers:
         }
     }
     peer.ip().to_string()
+}
+
+// --- Health ---
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    db: &'static str,
+}
+
+/// Health response: 200 `{"status":"ok","db":"ok"}` or
+/// 503 `{"status":"degraded","db":"error"}`.
+fn health_response(db_ok: bool) -> Response {
+    if db_ok {
+        Json(HealthResponse {
+            status: "ok",
+            db: "ok",
+        })
+        .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse {
+                status: "degraded",
+                db: "error",
+            }),
+        )
+            .into_response()
+    }
+}
+
+/// Public liveness/readiness probe for Docker and systemd.
+async fn health(State(state): State<AppState>) -> Response {
+    let check = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        state.db.call(|db| db.ping()),
+    )
+    .await;
+    let db_ok = match check {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            warn!("Health check: database error: {e:#}");
+            false
+        }
+        Err(_) => {
+            warn!("Health check: database did not answer within 2 s");
+            false
+        }
+    };
+    health_response(db_ok)
 }
 
 // --- Auth Handlers ---
@@ -2057,6 +2108,32 @@ mod tests {
             ..state
         };
         assert_eq!(public_me_ip(trusted).await, "203.0.113.50");
+    }
+
+    #[tokio::test]
+    async fn test_health_endpoint_is_public() {
+        let (state, _token) = test_app_state();
+        let app = build_router(state);
+        let req = Request::builder()
+            .uri("/api/health")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(resp).await,
+            serde_json::json!({"status": "ok", "db": "ok"})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_health_degraded_shape() {
+        let resp = health_response(false);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_body(resp).await,
+            serde_json::json!({"status": "degraded", "db": "error"})
+        );
     }
 
     fn ws_request(uri: &str, cookie: Option<&str>) -> Request<Body> {

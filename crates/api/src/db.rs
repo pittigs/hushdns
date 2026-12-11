@@ -183,6 +183,13 @@ impl Database {
             .map_err(|e| anyhow::anyhow!("database task failed: {e}"))?
     }
 
+    /// Trivial read used by the health check.
+    pub fn ping(&self) -> Result<()> {
+        let one: i64 = self.reader().query_row("SELECT 1", [], |r| r.get(0))?;
+        anyhow::ensure!(one == 1, "unexpected ping result");
+        Ok(())
+    }
+
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
         let conn = Connection::open(path)?;
