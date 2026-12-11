@@ -192,7 +192,7 @@ impl Database {
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
 
         // High-concurrency SQLite settings
         conn.execute_batch(
@@ -299,6 +299,8 @@ impl Database {
             info!("Migrated bypass_requests table to include mac_verified");
         }
 
+        migrate_rollups(&mut conn)?;
+
         // Remove legacy default blocklists if present (while preserving custom user-added URLs)
         conn.execute(
             "DELETE FROM blocklists WHERE url IN (?1, ?2, ?3)",
@@ -341,6 +343,27 @@ impl Database {
         if events.is_empty() {
             return Ok(());
         }
+
+        // Aggregate the batch once in memory; the rollup tables then get one
+        // upsert per distinct key instead of one per event.
+        let mut hourly: HashMap<(String, &'static str), (i64, f64)> = HashMap::new();
+        let mut domains: HashMap<(&str, &'static str), i64> = HashMap::new();
+        let mut clients: HashMap<&str, (i64, Option<&str>)> = HashMap::new();
+        for ev in events {
+            let status = status_str(&ev.status);
+            let h = hourly
+                .entry((hour_bucket(&ev.timestamp), status))
+                .or_insert((0, 0.0));
+            h.0 += 1;
+            h.1 += ev.latency_ms;
+            *domains.entry((ev.domain.as_str(), status)).or_insert(0) += 1;
+            let c = clients.entry(ev.client_ip.as_str()).or_insert((0, None));
+            c.0 += 1;
+            if ev.client_mac.is_some() {
+                c.1 = ev.client_mac.as_deref();
+            }
+        }
+
         let mut conn = self.writer();
         let tx = conn.transaction()?;
         {
@@ -349,115 +372,117 @@ impl Database {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for ev in events {
-                let status_str = match ev.status {
-                    QueryStatus::Blocked => "blocked",
-                    QueryStatus::Bypassed => "bypassed",
-                    QueryStatus::Cached => "cached",
-                    QueryStatus::Forwarded => "forwarded",
-                    QueryStatus::Local => "local",
-                    QueryStatus::Error => "error",
-                };
                 stmt.execute(params![
                     ev.timestamp.to_rfc3339(),
                     ev.client_ip,
                     ev.client_mac,
                     ev.domain,
                     ev.query_type,
-                    status_str,
+                    status_str(&ev.status),
                     ev.upstream,
                     ev.latency_ms,
                 ])?;
+            }
+
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO stats_hourly (hour, status, count, latency_sum) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(hour, status) DO UPDATE SET
+                     count = count + excluded.count,
+                     latency_sum = latency_sum + excluded.latency_sum",
+            )?;
+            for ((hour, status), (count, latency)) in &hourly {
+                stmt.execute(params![hour, status, count, latency])?;
+            }
+
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO stats_domains (domain, status, count) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(domain, status) DO UPDATE SET count = count + excluded.count",
+            )?;
+            for ((domain, status), count) in &domains {
+                stmt.execute(params![domain, status, count])?;
+            }
+
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO stats_clients (client_ip, count, client_mac) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(client_ip) DO UPDATE SET
+                     count = count + excluded.count,
+                     client_mac = COALESCE(excluded.client_mac, client_mac)",
+            )?;
+            for (ip, (count, mac)) in &clients {
+                stmt.execute(params![ip, count, mac])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
+    /// Dashboard statistics, read from the rollup tables (`stats_hourly`,
+    /// `stats_domains`, `stats_clients`) instead of scanning `query_logs`.
+    /// The rollups are maintained in the same transaction as every log
+    /// insert and prune, so the numbers equal a full scan of `query_logs`.
     pub fn get_stats(&self) -> Result<StatsSnapshot> {
         let conn = self.reader();
+        // One snapshot for all queries below
+        let tx = conn.unchecked_transaction()?;
 
-        let (total, blocked, bypassed, cached, forwarded, local, error, avg_latency): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            f64,
-        ) = conn.query_row(
-            "SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'bypassed' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'cached' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'forwarded' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'local' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0),
-                COALESCE(AVG(latency_ms), 0.0)
-             FROM query_logs",
-            [],
-            |row| {
+        let mut by_status: HashMap<String, i64> = HashMap::new();
+        let mut total = 0i64;
+        let mut latency_sum = 0.0f64;
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT status, SUM(count), SUM(latency_sum) FROM stats_hourly GROUP BY status",
+            )?;
+            let rows = stmt.query_map([], |r| {
                 Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, f64>(2)?,
                 ))
-            },
-        )?;
-
+            })?;
+            for row in rows {
+                let (status, count, latency) = row?;
+                total += count;
+                latency_sum += latency;
+                by_status.insert(status, count);
+            }
+        }
+        let count_of = |s: &str| by_status.get(s).copied().unwrap_or(0);
+        let blocked = count_of("blocked");
+        let avg_latency = if total > 0 {
+            latency_sum / total as f64
+        } else {
+            0.0
+        };
         let block_rate = if total > 0 {
             (blocked as f64 / total as f64) * 100.0
         } else {
             0.0
         };
 
-        let mut top_blocked = Vec::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT domain, COUNT(*) as c FROM query_logs
-                 WHERE status = 'blocked'
-                 GROUP BY domain ORDER BY c DESC LIMIT 10",
-            )?;
+        let domain_counts = |sql: &str| -> Result<Vec<DomainCount>> {
+            let mut stmt = tx.prepare_cached(sql)?;
             let rows = stmt.query_map([], |r| {
                 Ok(DomainCount {
                     domain: r.get(0)?,
                     count: r.get(1)?,
                 })
             })?;
-            for r in rows.flatten() {
-                top_blocked.push(r);
-            }
-        }
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        let top_blocked = domain_counts(
+            "SELECT domain, count FROM stats_domains
+             WHERE status = 'blocked'
+             ORDER BY count DESC LIMIT 10",
+        )?;
+        let top_allowed = domain_counts(
+            "SELECT domain, SUM(count) AS c FROM stats_domains
+             WHERE status IN ('cached', 'forwarded', 'bypassed')
+             GROUP BY domain ORDER BY c DESC LIMIT 10",
+        )?;
 
-        let mut top_allowed = Vec::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT domain, COUNT(*) as c FROM query_logs
-                 WHERE status IN ('cached', 'forwarded', 'bypassed')
-                 GROUP BY domain ORDER BY c DESC LIMIT 10",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok(DomainCount {
-                    domain: r.get(0)?,
-                    count: r.get(1)?,
-                })
-            })?;
-            for r in rows.flatten() {
-                top_allowed.push(r);
-            }
-        }
-
-        let mut top_clients = Vec::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT client_ip, COUNT(*) as c FROM query_logs
-                 GROUP BY client_ip ORDER BY c DESC LIMIT 10",
+        let top_clients = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT client_ip, count FROM stats_clients ORDER BY count DESC LIMIT 10",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(ClientCount {
@@ -465,42 +490,39 @@ impl Database {
                     count: r.get(1)?,
                 })
             })?;
-            for r in rows.flatten() {
-                top_clients.push(r);
-            }
-        }
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
 
-        // Build complete 24-hour timeline so empty hours appear cleanly
+        // Complete 24-hour timeline so empty hours appear cleanly
         let now = Utc::now();
-        let cutoff = (now - Duration::hours(24)).to_rfc3339();
+        let first_hour = hour_bucket(&(now - Duration::hours(23)));
         let mut bucket_map: HashMap<String, (i64, i64)> = HashMap::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT
-                    substr(timestamp, 1, 13) || ':00' as hour_bucket,
-                    COUNT(*) as total,
-                    SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) as blocked
-                 FROM query_logs
-                 WHERE timestamp >= ?1
-                 GROUP BY hour_bucket",
+            let mut stmt = tx.prepare_cached(
+                "SELECT hour,
+                        SUM(count),
+                        SUM(CASE WHEN status = 'blocked' THEN count ELSE 0 END)
+                 FROM stats_hourly
+                 WHERE hour >= ?1
+                 GROUP BY hour",
             )?;
-            let rows = stmt.query_map(params![cutoff], |r| {
+            let rows = stmt.query_map(params![first_hour], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
                 ))
             })?;
-            for r in rows.flatten() {
-                bucket_map.insert(r.0, (r.1, r.2));
+            for row in rows {
+                let (hour, total, blocked) = row?;
+                bucket_map.insert(hour, (total, blocked));
             }
         }
+        tx.finish()?;
 
         let mut timeline = Vec::with_capacity(24);
         for offset in 0..24 {
-            let hour_key = (now - Duration::hours(23 - offset))
-                .format("%Y-%m-%dT%H:00")
-                .to_string();
+            let hour_key = hour_bucket(&(now - Duration::hours(23 - offset)));
             let (h_total, h_blocked) = bucket_map.get(&hour_key).copied().unwrap_or((0, 0));
             timeline.push(TimelineBucket {
                 hour: hour_key,
@@ -512,11 +534,11 @@ impl Database {
         Ok(StatsSnapshot {
             total_queries: total,
             blocked_queries: blocked,
-            bypassed_queries: bypassed,
-            cached_queries: cached,
-            forwarded_queries: forwarded,
-            local_queries: local,
-            error_queries: error,
+            bypassed_queries: count_of("bypassed"),
+            cached_queries: count_of("cached"),
+            forwarded_queries: count_of("forwarded"),
+            local_queries: count_of("local"),
+            error_queries: count_of("error"),
             block_rate,
             avg_latency_ms: avg_latency,
             top_blocked,
@@ -1005,11 +1027,11 @@ impl Database {
 
     pub fn list_recent_clients(&self) -> Result<Vec<(String, Option<String>, i64)>> {
         let conn = self.reader();
+        // From the client rollup (6i); the MAC is the latest one logged.
         let mut stmt = conn.prepare(
-            "SELECT client_ip, MAX(client_mac) as mac, COUNT(*) as cnt
-             FROM query_logs
-             GROUP BY client_ip
-             ORDER BY cnt DESC
+            "SELECT client_ip, client_mac, count
+             FROM stats_clients
+             ORDER BY count DESC
              LIMIT 100",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1083,13 +1105,58 @@ impl Database {
         Ok(())
     }
 
+    /// Delete query logs older than `days` and subtract exactly those rows
+    /// from the rollup tables (same transaction), so the dashboard keeps
+    /// matching `query_logs`. Rollup rows that reach zero are removed.
     pub fn prune_old_queries(&self, days: i64) -> Result<usize> {
         let cutoff = (Utc::now() - Duration::days(days.max(0))).to_rfc3339();
-        let conn = self.writer();
-        let deleted = conn.execute(
+        let mut conn = self.writer();
+        let tx = conn.transaction()?;
+        tx.execute(
+            &format!(
+                "WITH d AS (
+                     SELECT {HOUR_BUCKET_SQL} AS hour, status,
+                            COUNT(*) AS c, COALESCE(SUM(latency_ms), 0) AS l
+                     FROM query_logs WHERE timestamp < ?1 GROUP BY 1, 2
+                 )
+                 UPDATE stats_hourly
+                 SET count = stats_hourly.count - d.c,
+                     latency_sum = stats_hourly.latency_sum - d.l
+                 FROM d
+                 WHERE stats_hourly.hour = d.hour AND stats_hourly.status = d.status"
+            ),
+            params![cutoff],
+        )?;
+        tx.execute(
+            "WITH d AS (
+                 SELECT domain, status, COUNT(*) AS c
+                 FROM query_logs WHERE timestamp < ?1 GROUP BY 1, 2
+             )
+             UPDATE stats_domains SET count = stats_domains.count - d.c
+             FROM d
+             WHERE stats_domains.domain = d.domain AND stats_domains.status = d.status",
+            params![cutoff],
+        )?;
+        tx.execute(
+            "WITH d AS (
+                 SELECT client_ip, COUNT(*) AS c
+                 FROM query_logs WHERE timestamp < ?1 GROUP BY 1
+             )
+             UPDATE stats_clients SET count = stats_clients.count - d.c
+             FROM d
+             WHERE stats_clients.client_ip = d.client_ip",
+            params![cutoff],
+        )?;
+        tx.execute_batch(
+            "DELETE FROM stats_hourly WHERE count <= 0;
+             DELETE FROM stats_domains WHERE count <= 0;
+             DELETE FROM stats_clients WHERE count <= 0;",
+        )?;
+        let deleted = tx.execute(
             "DELETE FROM query_logs WHERE timestamp < ?1",
             params![cutoff],
         )?;
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -1164,6 +1231,78 @@ impl Database {
             }
         })
     }
+}
+
+fn status_str(status: &QueryStatus) -> &'static str {
+    match status {
+        QueryStatus::Blocked => "blocked",
+        QueryStatus::Bypassed => "bypassed",
+        QueryStatus::Cached => "cached",
+        QueryStatus::Forwarded => "forwarded",
+        QueryStatus::Local => "local",
+        QueryStatus::Error => "error",
+    }
+}
+
+/// Hour bucket key, e.g. `2026-12-11T14:00`. Matches
+/// `substr(timestamp, 1, 13) || ':00'` for the stored RFC 3339 UTC timestamps.
+fn hour_bucket(ts: &DateTime<Utc>) -> String {
+    ts.format("%Y-%m-%dT%H:00").to_string()
+}
+
+const HOUR_BUCKET_SQL: &str = "substr(timestamp, 1, 13) || ':00'";
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Create the dashboard rollup tables and, if they are new, backfill them
+/// from the existing `query_logs` in one transaction (6i).
+fn migrate_rollups(conn: &mut Connection) -> Result<()> {
+    if table_exists(conn, "stats_hourly")? {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let tx = conn.transaction()?;
+    tx.execute_batch(&format!(
+        "CREATE TABLE stats_hourly (
+             hour TEXT NOT NULL,
+             status TEXT NOT NULL,
+             count INTEGER NOT NULL,
+             latency_sum REAL NOT NULL,
+             PRIMARY KEY (hour, status)
+         ) WITHOUT ROWID;
+         CREATE TABLE stats_domains (
+             domain TEXT NOT NULL,
+             status TEXT NOT NULL,
+             count INTEGER NOT NULL,
+             PRIMARY KEY (domain, status)
+         ) WITHOUT ROWID;
+         CREATE TABLE stats_clients (
+             client_ip TEXT PRIMARY KEY,
+             count INTEGER NOT NULL,
+             client_mac TEXT
+         ) WITHOUT ROWID;
+
+         INSERT INTO stats_hourly (hour, status, count, latency_sum)
+             SELECT {HOUR_BUCKET_SQL}, status, COUNT(*), COALESCE(SUM(latency_ms), 0)
+             FROM query_logs GROUP BY 1, 2;
+         INSERT INTO stats_domains (domain, status, count)
+             SELECT domain, status, COUNT(*) FROM query_logs GROUP BY 1, 2;
+         INSERT INTO stats_clients (client_ip, count, client_mac)
+             SELECT client_ip, COUNT(*), MAX(client_mac) FROM query_logs GROUP BY 1;"
+    ))?;
+    tx.commit()?;
+    info!(
+        "Created dashboard rollup tables (backfilled from query_logs in {:?})",
+        started.elapsed()
+    );
+    Ok(())
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -1410,6 +1549,241 @@ mod tests {
         assert_eq!(db.list_active_bypasses().unwrap().len(), 2);
     }
 
+    /// Reference: the pre-6i dashboard numbers computed by scanning query_logs.
+    struct RawStats {
+        by_status: HashMap<String, i64>,
+        total: i64,
+        avg_latency: f64,
+        top_blocked: Vec<i64>,
+        top_allowed: Vec<i64>,
+        top_clients: Vec<i64>,
+        top_blocked_first: Option<String>,
+        clients: HashMap<String, i64>,
+        timeline: HashMap<String, (i64, i64)>,
+    }
+
+    fn raw_stats(db: &Database) -> RawStats {
+        let conn = db.writer();
+        let counts = |sql: &str| -> Vec<i64> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(1)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let mut by_status = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT status, COUNT(*) FROM query_logs GROUP BY status")
+                .unwrap();
+            for row in stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap()
+            {
+                let (k, v) = row.unwrap();
+                by_status.insert(k, v);
+            }
+        }
+        let (total, avg_latency): (i64, f64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(AVG(latency_ms), 0.0) FROM query_logs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let top_blocked_first = conn
+            .query_row(
+                "SELECT domain, COUNT(*) c FROM query_logs WHERE status = 'blocked'
+                 GROUP BY domain ORDER BY c DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        let mut clients = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT client_ip, COUNT(*) FROM query_logs GROUP BY client_ip")
+                .unwrap();
+            for row in stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap()
+            {
+                let (k, v) = row.unwrap();
+                clients.insert(k, v);
+            }
+        }
+        let mut timeline = HashMap::new();
+        {
+            let cutoff = (Utc::now() - Duration::hours(24)).to_rfc3339();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT substr(timestamp, 1, 13) || ':00', COUNT(*),
+                            SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END)
+                     FROM query_logs WHERE timestamp >= ?1 GROUP BY 1",
+                )
+                .unwrap();
+            for row in stmt
+                .query_map(params![cutoff], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .unwrap()
+            {
+                let (h, t, b) = row.unwrap();
+                timeline.insert(h, (t, b));
+            }
+        }
+        RawStats {
+            by_status,
+            total,
+            avg_latency,
+            top_blocked: counts(
+                "SELECT domain, COUNT(*) c FROM query_logs WHERE status = 'blocked'
+                 GROUP BY domain ORDER BY c DESC LIMIT 10",
+            ),
+            top_allowed: counts(
+                "SELECT domain, COUNT(*) c FROM query_logs
+                 WHERE status IN ('cached', 'forwarded', 'bypassed')
+                 GROUP BY domain ORDER BY c DESC LIMIT 10",
+            ),
+            top_clients: counts(
+                "SELECT client_ip, COUNT(*) c FROM query_logs GROUP BY client_ip ORDER BY c DESC LIMIT 10",
+            ),
+            top_blocked_first,
+            clients,
+            timeline,
+        }
+    }
+
+    fn assert_stats_match_raw(db: &Database) {
+        let raw = raw_stats(db);
+        let st = db.get_stats().unwrap();
+        let s = |k: &str| raw.by_status.get(k).copied().unwrap_or(0);
+        assert_eq!(st.total_queries, raw.total);
+        assert_eq!(st.blocked_queries, s("blocked"));
+        assert_eq!(st.bypassed_queries, s("bypassed"));
+        assert_eq!(st.cached_queries, s("cached"));
+        assert_eq!(st.forwarded_queries, s("forwarded"));
+        assert_eq!(st.local_queries, s("local"));
+        assert_eq!(st.error_queries, s("error"));
+        assert!(
+            (st.avg_latency_ms - raw.avg_latency).abs() < 1e-6,
+            "{} vs {}",
+            st.avg_latency_ms,
+            raw.avg_latency
+        );
+        // Ties may order differently, so compare the count columns
+        let c = |v: &[DomainCount]| v.iter().map(|d| d.count).collect::<Vec<_>>();
+        assert_eq!(c(&st.top_blocked), raw.top_blocked);
+        assert_eq!(c(&st.top_allowed), raw.top_allowed);
+        assert_eq!(
+            st.top_clients.iter().map(|c| c.count).collect::<Vec<_>>(),
+            raw.top_clients
+        );
+        if raw.top_blocked.len() > 1 && raw.top_blocked[0] > raw.top_blocked[1] {
+            assert_eq!(
+                Some(st.top_blocked[0].domain.clone()),
+                raw.top_blocked_first
+            );
+        }
+        for c in &st.top_clients {
+            assert_eq!(raw.clients.get(&c.client_ip), Some(&c.count));
+        }
+        assert_eq!(st.timeline.len(), 24);
+        for b in &st.timeline {
+            let (t, bl) = raw.timeline.get(&b.hour).copied().unwrap_or((0, 0));
+            assert_eq!((b.total, b.blocked), (t, bl), "hour {}", b.hour);
+        }
+        let recent = db.list_recent_clients().unwrap();
+        assert_eq!(recent.len(), raw.clients.len().min(100));
+        for (ip, _, n) in recent {
+            assert_eq!(raw.clients.get(&ip), Some(&n));
+        }
+    }
+
+    fn old_events(n: usize, days: i64) -> Vec<QueryEvent> {
+        let mut evs = super::bench::synthetic_events(n, 7);
+        for e in &mut evs {
+            e.timestamp = Utc::now() - Duration::days(days) - Duration::minutes(5);
+        }
+        evs
+    }
+
+    #[test]
+    fn test_rollups_match_raw_scan_through_insert_and_prune() {
+        let db = Database::open(":memory:").unwrap();
+        assert_stats_match_raw(&db);
+
+        // Recent traffic in several batches + some traffic beyond retention
+        for seed in 1..=8u64 {
+            db.insert_queries(&super::bench::synthetic_events(500, seed * 7919))
+                .unwrap();
+        }
+        let mut recent_burst = super::bench::synthetic_events(300, 99);
+        for (i, e) in recent_burst.iter_mut().enumerate() {
+            e.timestamp = Utc::now() - Duration::minutes(i as i64 % 600);
+            e.client_mac = Some(format!("aa:bb:cc:dd:ee:{:02x}", i % 50));
+        }
+        db.insert_queries(&recent_burst).unwrap();
+        db.insert_queries(&old_events(400, 35)).unwrap();
+        assert_stats_match_raw(&db);
+        assert!(db.get_stats().unwrap().timeline.iter().any(|b| b.total > 0));
+
+        let pruned = db.prune_old_queries(30).unwrap();
+        assert_eq!(pruned, 400);
+        assert_stats_match_raw(&db);
+
+        // No rollup rows left at zero
+        let zeros: i64 = db
+            .writer()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM stats_hourly WHERE count <= 0)
+                      + (SELECT COUNT(*) FROM stats_domains WHERE count <= 0)
+                      + (SELECT COUNT(*) FROM stats_clients WHERE count <= 0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(zeros, 0);
+
+        // Pruning everything empties the rollups
+        let db = Database::open(":memory:").unwrap();
+        db.insert_queries(&old_events(250, 40)).unwrap();
+        assert_eq!(db.get_stats().unwrap().total_queries, 250);
+        assert_eq!(db.prune_old_queries(30).unwrap(), 250);
+        let empty = db.get_stats().unwrap();
+        assert_eq!(empty.total_queries, 0);
+        assert_eq!(empty.avg_latency_ms, 0.0);
+        assert!(empty.top_blocked.is_empty());
+        assert!(empty.top_allowed.is_empty());
+        assert!(empty.top_clients.is_empty());
+        assert!(db.list_recent_clients().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_rollups_backfilled_on_migration() {
+        let path = temp_db_path("rollup_backfill");
+        cleanup_db_files(&path);
+        {
+            // Pre-6i database: query_logs only
+            let db = Database::open(&path).unwrap();
+            db.insert_queries(&super::bench::synthetic_events(3000, 4242))
+                .unwrap();
+            db.writer()
+                .execute_batch(
+                    "DROP TABLE stats_hourly; DROP TABLE stats_domains; DROP TABLE stats_clients;",
+                )
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.get_stats().unwrap().total_queries, 3000);
+        assert_stats_match_raw(&db);
+        drop(db);
+        cleanup_db_files(&path);
+    }
+
     #[test]
     fn test_fresh_blocklist_seed_only_hagezi() {
         let db = Database::open(":memory:").unwrap();
@@ -1536,5 +1910,137 @@ mod tests {
         assert_eq!(stats_after.total_queries, 1);
         assert_eq!(stats_after.local_queries, 0);
         assert_eq!(stats_after.error_queries, 1);
+    }
+}
+
+/// Dashboard benchmark (6i). Run with:
+/// `cargo test -p dns-blocker-api --release -- --ignored bench_dashboard --nocapture`
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    pub(super) fn synthetic_events(n: usize, seed: u64) -> Vec<QueryEvent> {
+        let mut x = seed;
+        let mut next = move || {
+            // xorshift64
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let now = Utc::now();
+        (0..n)
+            .map(|_| {
+                let r = next();
+                // Skewed domain popularity: square a uniform draw
+                let u = (r % 10_000) as f64 / 10_000.0;
+                let domain_idx = (u * u * 20_000.0) as u64;
+                let status = match (r >> 20) % 100 {
+                    0..=19 => QueryStatus::Blocked,
+                    20..=59 => QueryStatus::Cached,
+                    60..=94 => QueryStatus::Forwarded,
+                    95..=97 => QueryStatus::Bypassed,
+                    98 => QueryStatus::Local,
+                    _ => QueryStatus::Error,
+                };
+                let age_secs = ((r >> 32) % (30 * 86_400)) as i64;
+                QueryEvent {
+                    timestamp: now - Duration::seconds(age_secs),
+                    client_ip: format!("192.168.1.{}", (r >> 40) % 50 + 2),
+                    client_mac: None,
+                    domain: format!("d{domain_idx}.example.com"),
+                    query_type: "A".into(),
+                    status,
+                    upstream: Some("udp://1.1.1.1:53".into()),
+                    latency_ms: ((r >> 48) % 500) as f64 / 10.0,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_dashboard() {
+        let rows: usize = std::env::var("BENCH_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_500_000);
+        let path =
+            std::env::temp_dir().join(format!("dns_blocker_bench_{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        let db = Database::open(&path).unwrap();
+
+        let t = Instant::now();
+        let batch = 5_000;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..rows / batch {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            db.insert_queries(&synthetic_events(batch, seed | 1))
+                .unwrap();
+        }
+        let insert = t.elapsed();
+        println!(
+            "inserted {rows} rows in {insert:?} ({:.0} rows/s)",
+            rows as f64 / insert.as_secs_f64()
+        );
+
+        let mut times = Vec::new();
+        let mut stats = None;
+        for _ in 0..5 {
+            let t = Instant::now();
+            stats = Some(db.get_stats().unwrap());
+            times.push(t.elapsed());
+        }
+        times.sort();
+        let stats = stats.unwrap();
+        println!(
+            "get_stats over {} rows: min {:?}, median {:?}, max {:?}",
+            stats.total_queries, times[0], times[2], times[4]
+        );
+        println!(
+            "  blocked={} top_blocked[0]={:?} top_clients[0]={:?} timeline_hours={}",
+            stats.blocked_queries,
+            stats.top_blocked.first().map(|d| (&d.domain, d.count)),
+            stats.top_clients.first().map(|c| (&c.client_ip, c.count)),
+            stats.timeline.len()
+        );
+
+        let t = Instant::now();
+        let clients = db.list_recent_clients().unwrap();
+        println!(
+            "list_recent_clients ({} clients): {:?}",
+            clients.len(),
+            t.elapsed()
+        );
+
+        // Small live batch, as the logger writes it
+        let t = Instant::now();
+        db.insert_queries(&synthetic_events(64, 42)).unwrap();
+        println!("insert 64-event batch: {:?}", t.elapsed());
+
+        // One day's worth of retention pruning (rollups are decremented too)
+        let t = Instant::now();
+        let pruned = db.prune_old_queries(29).unwrap();
+        println!("prune_old_queries(29): {pruned} rows in {:?}", t.elapsed());
+
+        // One-time migration backfill cost on an existing log
+        db.writer()
+            .execute_batch(
+                "DROP TABLE IF EXISTS stats_hourly; DROP TABLE IF EXISTS stats_domains;
+                 DROP TABLE IF EXISTS stats_clients;",
+            )
+            .unwrap();
+        drop(db);
+        let t = Instant::now();
+        let db = Database::open(&path).unwrap();
+        println!("re-open with rollup backfill: {:?}", t.elapsed());
+
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }
