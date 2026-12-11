@@ -14,9 +14,14 @@ services:
     #    (siehe cap_add unten) und `no-new-privileges` darf NICHT gesetzt sein,
     #    da der Kernel sonst File-Capabilities ignoriert.
     #
-    # WICHTIG beim Update von einem älteren (Root-)Image: Ein bestehendes
-    # ./data-Verzeichnis bzw. Volume gehört noch root. Einmalig anpassen:
-    #    sudo chown -R 10053:10053 ./data
+    # WICHTIG (Linux-Hosts): ./data muss UID/GID 10053 gehören.
+    #  - Neuinstallation: VOR dem ersten Start anlegen, sonst erstellt Docker
+    #    es als root:   mkdir -p data && sudo chown 10053:10053 data
+    #  - Update von einem älteren (Root-)Image: Ein bestehendes
+    #    ./data-Verzeichnis bzw. Volume gehört noch root. Einmalig anpassen:
+    #       sudo chown -R 10053:10053 ./data
+    #  (Docker Desktop auf macOS/Windows bildet Besitzrechte von Bind-Mounts
+    #   selbst ab; dort ist meist nichts zu tun.)
     # (bei einem benannten Volume z. B.:
     #    docker run --rm -v <volume>:/data alpine chown -R 10053:10053 /data)
     # Sonst bricht der Start mit "permission denied" auf dns_blocker.db ab.

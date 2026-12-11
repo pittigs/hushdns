@@ -91,15 +91,30 @@ RUN apk add --no-cache ca-certificates tzdata libgcc && \
     chown dnsblocker:dnsblocker /data && \
     chmod 0750 /data
 
-USER dnsblocker:dnsblocker
+# Numeric so runtimes (e.g. Kubernetes runAsNonRoot) can verify non-root.
+USER ${APP_UID}:${APP_GID}
 WORKDIR /data
 # A fresh named volume inherits /data's ownership from the image. Bind mounts
 # and volumes created by the old root image keep their owner: chown them to
 # 10053:10053 once (see docker-compose.yml).
 VOLUME ["/data"]
 
+# Defaults as ENV instead of CMD flags: CLI flags take precedence over ENV in
+# clap, so the previous `CMD ["--dns-port", "53", ...]` silently ignored
+# DNS_PORT / WEB_PORT / DNS_DB_PATH from `docker run -e` or compose.
+ENV DNS_PORT=53 \
+    WEB_PORT=8080 \
+    DNS_DB_PATH=/data/dns_blocker.db
+
 # DNS (UDP & TCP) and Embedded Web Dashboard / API
 EXPOSE 53/udp 53/tcp 8080/tcp
 
+# Liveness via the public, unauthenticated GET /api/health endpoint, using
+# busybox wget from the Alpine base (no extra package). Follows WEB_PORT and
+# DNS_LISTEN_ADDR; wildcard listen addresses are probed via loopback.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD addr="${DNS_LISTEN_ADDR:-0.0.0.0}"; \
+        case "$addr" in 0.0.0.0) addr=127.0.0.1 ;; ::) addr="[::1]" ;; *:*) addr="[$addr]" ;; esac; \
+        wget -q -T 4 -O /dev/null "http://${addr}:${WEB_PORT:-8080}/api/health" || exit 1
+
 ENTRYPOINT ["/usr/local/bin/dns-blocker"]
-CMD ["--dns-port", "53", "--web-port", "8080", "--db-path", "/data/dns_blocker.db"]
