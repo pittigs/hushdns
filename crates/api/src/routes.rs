@@ -223,6 +223,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/public/bypass-requests", post(create_bypass_request))
         // Protected admin routes
         .route("/api/stats", get(get_stats))
+        .route("/api/admin/metrics", get(admin_metrics))
         .route("/api/pause", post(set_pause))
         .route("/api/queries", get(get_queries))
         .route("/api/rules", get(get_rules).post(add_rule))
@@ -733,6 +734,16 @@ async fn create_bypass_request(
 }
 
 // --- Admin Handlers ---
+
+/// Live DNS engine counters. Admin-only on purpose: query volumes reveal how a
+/// network is used, so they are not part of the public `/api/health` probe.
+async fn admin_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<dns_blocker_core::metrics::DnsMetrics>, AppError> {
+    ensure_admin(&state, &headers).await?;
+    Ok(Json(state.dns_server.metrics()))
+}
 
 async fn get_stats(
     State(state): State<AppState>,
@@ -1486,6 +1497,7 @@ mod tests {
             ),
             (Method::DELETE, "/api/admin/local-dns/1", None),
             (Method::GET, "/api/admin/upstreams", None),
+            (Method::GET, "/api/admin/metrics", None),
             (
                 Method::POST,
                 "/api/admin/upstreams",
@@ -2261,5 +2273,32 @@ mod tests {
         let body = format!(r#"{{"password":"supersecret","setup_token":"{TEST_SETUP_TOKEN}"}}"#);
         let resp = app.clone().oneshot(setup_request(&body)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn test_admin_metrics_returns_dns_counters() {
+        let (state, token) = test_app_state();
+        let app = build_router(state);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/admin/metrics")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        for key in [
+            "total_queries",
+            "blocked",
+            "cache_hits",
+            "stale_served",
+            "prefetches",
+        ] {
+            assert!(body.get(key).is_some(), "missing {key} in {body}");
+        }
     }
 }

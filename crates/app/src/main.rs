@@ -69,6 +69,25 @@ struct Args {
     /// Skip downloading remote blocklists on startup (useful for offline tests)
     #[arg(long, default_value_t = false, env = "DNS_SKIP_INITIAL_SYNC")]
     skip_initial_sync: bool,
+
+    /// Serve expired cache entries immediately (TTL 30 s) while refreshing them
+    /// in the background (RFC 8767). Keeps answers fast when an entry just expired
+    /// or the upstream is briefly unreachable.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, env = "DNS_SERVE_STALE")]
+    serve_stale: bool,
+
+    /// How long past expiry a cache entry may still be served stale, in seconds.
+    #[arg(long, default_value_t = 86_400, env = "DNS_SERVE_STALE_WINDOW_SECS")]
+    serve_stale_window_secs: u64,
+
+    /// Refresh frequently used cache entries shortly before they expire.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, env = "DNS_PREFETCH")]
+    prefetch: bool,
+
+    /// Send cache misses to the first two upstreams in parallel and use the
+    /// first valid answer (faster, but doubles upstream traffic on misses).
+    #[arg(long, default_value_t = false, env = "DNS_RACE_UPSTREAMS")]
+    race_upstreams: bool,
 }
 
 #[tokio::main]
@@ -176,6 +195,14 @@ async fn main() -> anyhow::Result<()> {
         arp.clone(),
         local_dns.clone(),
         10_000,
+    );
+    dns_server.set_serve_stale(args.serve_stale);
+    dns_server.set_serve_stale_window(std::time::Duration::from_secs(args.serve_stale_window_secs));
+    dns_server.set_prefetch(args.prefetch);
+    dns_server.set_race_upstreams(args.race_upstreams);
+    info!(
+        "Answer tuning | serve-stale: {} (window {} s) | prefetch: {} | race upstreams: {}",
+        args.serve_stale, args.serve_stale_window_secs, args.prefetch, args.race_upstreams
     );
 
     // Start non-blocking SQLite batch logger
@@ -418,5 +445,26 @@ mod tests {
             PasswordAction::ResetWithoutPassword
         );
         assert!(db.get_setting("admin_password_hash").unwrap().is_none());
+    }
+
+    #[test]
+    fn answer_tuning_flags_parse_with_safe_defaults() {
+        let a = Args::try_parse_from(["dns-blocker"]).unwrap();
+        assert!(a.serve_stale && a.prefetch && !a.race_upstreams);
+        assert_eq!(a.serve_stale_window_secs, 86_400);
+
+        let a = Args::try_parse_from([
+            "dns-blocker",
+            "--serve-stale",
+            "false",
+            "--prefetch",
+            "false",
+            "--race-upstreams",
+            "--serve-stale-window-secs",
+            "3600",
+        ])
+        .unwrap();
+        assert!(!a.serve_stale && !a.prefetch && a.race_upstreams);
+        assert_eq!(a.serve_stale_window_secs, 3600);
     }
 }
