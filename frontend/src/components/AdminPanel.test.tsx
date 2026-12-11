@@ -27,6 +27,19 @@ describe('AdminPanel smoke tests', () => {
     ).toBeInTheDocument();
   });
 
+  it('formats dashboard numbers the German way', async () => {
+    installAdminMocks();
+    renderPanel();
+    await screen.findByText('DNS-Anfragen gesamt');
+    // block_rate 16.2 → "16,2 %", avg_latency_ms 12.5 → "12,50 ms". The narrow no-break
+    // space is collapsed to a plain space by the default text normalizer.
+    expect(screen.getAllByText('16,2 %').length).toBeGreaterThan(0);
+    expect(screen.getByText('12,50 ms')).toBeInTheDocument();
+    expect(
+      screen.getByRole('img', { name: /Verteilung der DNS-Anfragen nach Status: Blockiert 200/ })
+    ).toBeInTheDocument();
+  });
+
   it('opens the live WebSocket without a token in the URL', async () => {
     installAdminMocks();
     renderPanel();

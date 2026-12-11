@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
-import { Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { RefreshCw, Trash2 } from 'lucide-react';
 import { api, BlocklistRecord } from '../../api';
 import type { AdminTabContext } from './types';
+import { formatCount } from '../../format';
+import { btnIconDanger, btnPrimary, btnSecondary, input, panel } from '../ui';
 
 interface ListsTabProps extends AdminTabContext {
   lists: BlocklistRecord[];
@@ -70,23 +72,19 @@ export default function ListsTab({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-base font-semibold">Remote-Blocklisten (Hosts / Adblock)</h2>
-        <button
-          onClick={handleRefreshLists}
-          disabled={refreshing}
-          className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-        >
-          <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+        <h2 className="text-base font-semibold text-ink">Remote-Blocklisten (Hosts / Adblock)</h2>
+        <button onClick={handleRefreshLists} disabled={refreshing} className={btnSecondary}>
+          <RefreshCw
+            className={`h-4 w-4 text-muted ${refreshing ? 'animate-spin' : ''}`}
+            aria-hidden="true"
+          />
           {refreshing ? 'Aktualisiere…' : 'Alle Listen jetzt aktualisieren'}
         </button>
       </div>
 
-      <form
-        onSubmit={handleAddList}
-        className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:grid-cols-12"
-      >
+      <form onSubmit={handleAddList} className={`${panel} grid grid-cols-1 gap-3 p-4 sm:grid-cols-12`}>
         <label htmlFor="new-list-name" className="sr-only">
           Name der Blockliste
         </label>
@@ -96,7 +94,7 @@ export default function ListsTab({
           value={newListName}
           onChange={(e) => setNewListName(e.target.value)}
           placeholder="Name (z. B. HaGeZi Threat Intelligence)"
-          className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none sm:col-span-4"
+          className={`${input} sm:col-span-4`}
         />
         <label htmlFor="new-list-url" className="sr-only">
           URL der Blockliste
@@ -107,77 +105,75 @@ export default function ListsTab({
           value={newListUrl}
           onChange={(e) => setNewListUrl(e.target.value)}
           placeholder="https://…/pro.plus.txt"
-          className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none sm:col-span-6"
+          className={`${input} font-mono placeholder:font-sans sm:col-span-6`}
         />
-        <button
-          type="submit"
-          className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium text-slate-950 hover:bg-emerald-400 sm:col-span-2"
-        >
-          <Plus className="h-4 w-4" /> Hinzufügen
+        <button type="submit" className={`${btnPrimary} sm:col-span-2`}>
+          Hinzufügen
         </button>
       </form>
 
-      <div className="space-y-3">
-        {lists.length === 0 && (
-          <p className="rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-8 text-center text-sm text-slate-400">
-            Noch keine Blocklisten hinzugefügt.
-          </p>
-        )}
-        {lists.map((list) => (
-          <div
-            key={list.id}
-            className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-4"
-          >
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-medium text-slate-100">{list.name}</span>
-                <span className="rounded-full bg-slate-800 px-2 py-0.5 text-xs text-slate-300">
-                  {list.rule_count.toLocaleString('de-DE')} Einträge
-                </span>
-                {list.last_updated && (
-                  <span className="text-xs text-slate-400">
-                    • Aktualisiert: {new Date(list.last_updated).toLocaleString('de-DE')}
+      {lists.length === 0 ? (
+        <p className={`${panel} px-4 py-8 text-center text-sm text-muted`}>
+          Noch keine Blocklisten hinzugefügt.
+        </p>
+      ) : (
+        <ul className={`${panel} divide-y divide-line`}>
+          {lists.map((list) => (
+            <li key={list.id} className="flex flex-wrap items-center justify-between gap-4 px-4 py-3">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <span className="font-medium text-ink">{list.name}</span>
+                  <span className="text-sm text-muted">
+                    <span className="font-mono tabular-nums text-ink">
+                      {formatCount(list.rule_count)}
+                    </span>{' '}
+                    Einträge
                   </span>
-                )}
+                  {list.last_updated && (
+                    <span className="text-sm text-muted">
+                      Aktualisiert: {new Date(list.last_updated).toLocaleString('de-DE')}
+                    </span>
+                  )}
+                </div>
+                <p className="truncate font-mono text-sm text-muted">{list.url}</p>
               </div>
-              <p className="truncate font-mono text-xs text-slate-400">{list.url}</p>
-            </div>
 
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={list.enabled}
-                aria-label={`Blockliste ${list.name} aktiv`}
-                onClick={() => handleToggleList(list.id, !list.enabled)}
-                className="inline-flex items-center gap-2 text-xs font-medium text-slate-300"
-              >
-                <span
-                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-                    list.enabled ? 'bg-emerald-500' : 'bg-slate-700'
-                  }`}
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={list.enabled}
+                  aria-label={`Blockliste ${list.name} aktiv`}
+                  onClick={() => handleToggleList(list.id, !list.enabled)}
+                  className="inline-flex items-center gap-2 rounded-md text-sm text-ink"
                 >
                   <span
-                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                      list.enabled ? 'translate-x-6' : 'translate-x-1'
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                      list.enabled ? 'border-brand bg-brand' : 'border-line bg-paper'
                     }`}
-                  />
-                </span>
-                <span>{list.enabled ? 'Aktiv' : 'Aus'}</span>
-              </button>
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full transition-transform ${
+                        list.enabled ? 'translate-x-[18px] bg-brand-contrast' : 'translate-x-0.5 bg-muted'
+                      }`}
+                    />
+                  </span>
+                  <span className="w-9 text-left">{list.enabled ? 'Aktiv' : 'Aus'}</span>
+                </button>
 
-              <button
-                onClick={() => handleDeleteList(list.id)}
-                className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
-                title="Löschen"
-                aria-label={`Blockliste ${list.name} löschen`}
-              >
-                <Trash2 className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
+                <button
+                  onClick={() => handleDeleteList(list.id)}
+                  className={btnIconDanger}
+                  title="Löschen"
+                  aria-label={`Blockliste ${list.name} löschen`}
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

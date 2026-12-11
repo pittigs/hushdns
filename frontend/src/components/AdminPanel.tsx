@@ -188,7 +188,7 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
   const ctx = { showToast, reportError };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
+    <div className="min-h-screen bg-paper text-ink">
       <AdminHeader
         tab={tab}
         onTabChange={setTab}

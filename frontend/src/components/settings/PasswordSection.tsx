@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { AlertCircle, CheckCircle2, KeyRound, Loader2, Save } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import { api, HttpError, UnauthorizedError } from '../../api';
 import { describeApiError, extractErrorMessage } from '../../errors';
+import { btnPrimary, errorBox, h2, input, label, lead, okBox, panel } from '../ui';
 
 export const MIN_PASSWORD_LENGTH = 6;
 
@@ -22,8 +23,7 @@ function passwordErrorMessage(err: unknown): string {
   return describeApiError(err, 'Passwort konnte nicht geändert werden.');
 }
 
-const inputClass =
-  'w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none';
+const inputClass = `${input} w-full`;
 
 export default function PasswordSection({ onUnauthorized }: PasswordSectionProps) {
   const [currentPassword, setCurrentPassword] = useState('');
@@ -75,25 +75,22 @@ export default function PasswordSection({ onUnauthorized }: PasswordSectionProps
   };
 
   return (
-    <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 sm:p-6">
-      <div className="flex items-start gap-3">
-        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/30">
-          <KeyRound className="h-5 w-5" />
-        </div>
-        <div>
-          <h2 className="text-base font-semibold text-slate-100">Admin-Passwort ändern</h2>
-          <p className="mt-0.5 text-xs text-slate-400">
-            Mindestens {MIN_PASSWORD_LENGTH} Zeichen. Nach der Änderung bleibst du angemeldet.
-          </p>
-        </div>
+    <section className={panel} aria-labelledby="password-heading">
+      <div className="border-b border-line px-4 py-3">
+        <h2 id="password-heading" className={h2}>
+          Admin-Passwort ändern
+        </h2>
+        <p className={lead}>
+          Mindestens {MIN_PASSWORD_LENGTH} Zeichen. Nach der Änderung bleibst du angemeldet.
+        </p>
       </div>
 
-      <form onSubmit={handleSubmit} className="mt-5 space-y-3" noValidate>
+      <form onSubmit={handleSubmit} className="space-y-3 px-4 py-4" noValidate>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div>
             <label
               htmlFor="current-password"
-              className="mb-1 block text-xs font-medium text-slate-400"
+              className={label}
             >
               Aktuelles Passwort
             </label>
@@ -110,7 +107,7 @@ export default function PasswordSection({ onUnauthorized }: PasswordSectionProps
             />
           </div>
           <div>
-            <label htmlFor="new-password" className="mb-1 block text-xs font-medium text-slate-400">
+            <label htmlFor="new-password" className={label}>
               Neues Passwort
             </label>
             <input
@@ -129,7 +126,7 @@ export default function PasswordSection({ onUnauthorized }: PasswordSectionProps
           <div>
             <label
               htmlFor="confirm-new-password"
-              className="mb-1 block text-xs font-medium text-slate-400"
+              className={label}
             >
               Neues Passwort bestätigen
             </label>
@@ -150,18 +147,16 @@ export default function PasswordSection({ onUnauthorized }: PasswordSectionProps
         {error && (
           <div
             role="alert"
-            className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+            className={errorBox}
           >
-            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{error}</span>
           </div>
         )}
         {success && (
           <div
             role="status"
-            className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300"
+            className={okBox}
           >
-            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{success}</span>
           </div>
         )}
@@ -170,13 +165,9 @@ export default function PasswordSection({ onUnauthorized }: PasswordSectionProps
           <button
             type="submit"
             disabled={saving}
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+            className={btnPrimary}
           >
-            {saving ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Save className="h-4 w-4" aria-hidden="true" />
-            )}
+            {saving && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
             {saving ? 'Speichere…' : 'Passwort ändern'}
           </button>
         </div>

@@ -1,56 +1,55 @@
 import React from 'react';
-import { Activity, Database as DbIcon, ShieldAlert, ShieldCheck, Zap } from 'lucide-react';
 import type { DashboardStats } from '../../api';
+import { formatCount, formatMs, formatPercent } from '../../format';
 import QueryPieChart from '../QueryPieChart';
+import { panel } from '../ui';
 
 export default function DashboardTab({ stats }: { stats: DashboardStats }) {
   return (
-    <div className="space-y-6">
-      {/* KPI Cards */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <KpiCard
+    <div className="space-y-5">
+      {/* KPI row: one box, cells separated by hairlines */}
+      <dl className="grid grid-cols-1 gap-px overflow-hidden rounded-md border border-line bg-line sm:grid-cols-2 lg:grid-cols-4">
+        <Kpi
           title="DNS-Anfragen gesamt"
-          value={stats.total_queries.toLocaleString('de-DE')}
-          sub={`${stats.blocked_rules_count.toLocaleString('de-DE')} geblockte Domains geladen`}
-          icon={<Activity className="h-5 w-5 text-sky-400" />}
+          value={formatCount(stats.total_queries)}
+          sub={`${formatCount(stats.blocked_rules_count)} geblockte Domains geladen`}
         />
-        <KpiCard
+        <Kpi
           title="Blockiert"
-          value={`${stats.blocked_queries.toLocaleString('de-DE')} (${stats.block_rate.toFixed(1)}%)`}
+          value={formatCount(stats.blocked_queries)}
+          valueClass="text-signal"
+          extra={formatPercent(stats.block_rate)}
           sub={
             stats.bypassed_queries > 0
-              ? `${stats.bypassed_queries.toLocaleString('de-DE')} via Client-Freigabe durchgelassen`
+              ? `${formatCount(stats.bypassed_queries)} via Client-Freigabe durchgelassen`
               : 'Werbung & Tracker gestoppt'
           }
-          icon={<ShieldAlert className="h-5 w-5 text-rose-400" />}
         />
-        <KpiCard
+        <Kpi
           title="Cache-Hits"
-          value={stats.cached_queries.toLocaleString('de-DE')}
-          sub={`${stats.cache_entries.toLocaleString('de-DE')} aktuell im RAM-Cache`}
-          icon={<DbIcon className="h-5 w-5 text-emerald-400" />}
+          value={formatCount(stats.cached_queries)}
+          sub={`${formatCount(stats.cache_entries)} aktuell im RAM-Cache`}
         />
-        <KpiCard
+        <Kpi
           title="Ø Antwortzeit"
-          value={`${stats.avg_latency_ms.toFixed(2)} ms`}
-          sub={`${stats.active_bypasses_count} aktive Client-Freigabe(n)`}
-          icon={<Zap className="h-5 w-5 text-amber-400" />}
+          value={formatMs(stats.avg_latency_ms)}
+          sub={`${formatCount(stats.active_bypasses_count)} aktive Client-Freigabe(n)`}
         />
-      </div>
+      </dl>
 
-      {/* 24h Activity Bar Chart & Query Distribution Donut Chart */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 lg:col-span-8">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
+      {/* 24h activity & query distribution */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <section className={`${panel} flex flex-col p-4 lg:col-span-8`} aria-labelledby="timeline-heading">
+          <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+            <h2 id="timeline-heading" className="text-base font-semibold text-ink">
               Aktivität (Letzte 24 Stunden, UTC)
             </h2>
-            <div className="flex items-center gap-4 text-xs text-slate-400">
+            <div className="flex items-center gap-4 text-sm text-muted">
               <span className="flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-sm bg-sky-500/80" /> Erlaubt
+                <span aria-hidden="true" className="h-2.5 w-2.5 rounded-sm bg-chart-1" /> Erlaubt
               </span>
               <span className="flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-sm bg-rose-500/90" /> Blockiert
+                <span aria-hidden="true" className="h-2.5 w-2.5 rounded-sm bg-signal" /> Blockiert
               </span>
             </div>
           </div>
@@ -60,41 +59,38 @@ export default function DashboardTab({ stats }: { stats: DashboardStats }) {
         <QueryPieChart stats={stats} className="lg:col-span-4" />
       </div>
 
-      {/* Top Lists (3 columns from md breakpoint) */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-        <TopListCard
+      {/* Top lists: one box, three columns */}
+      <div
+        className={`${panel} grid grid-cols-1 divide-y divide-line md:grid-cols-3 md:divide-x md:divide-y-0`}
+      >
+        <TopList
           title="Top Blockierte Domains"
           items={stats.top_blocked.map((d) => ({ label: d.domain, count: d.count }))}
-          accent="text-rose-400"
+          countClass="text-signal"
         />
-        <TopListCard
+        <TopList
           title="Top Erlaubte Domains"
           items={stats.top_allowed.map((d) => ({ label: d.domain, count: d.count }))}
-          accent="text-emerald-400"
         />
-        <TopListCard
+        <TopList
           title="Top Clients"
           items={stats.top_clients.map((c) => ({ label: c.client_ip, count: c.count }))}
-          accent="text-sky-400"
         />
       </div>
 
-      {/* Active Upstreams Info */}
-      <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-        <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-slate-400">
+      {/* Active upstreams */}
+      <section className={`${panel} p-4`} aria-labelledby="upstreams-heading">
+        <h2 id="upstreams-heading" className="mb-2 text-base font-semibold text-ink">
           Aktive Upstream-DNS-Server (Prioritätsreihenfolge)
         </h2>
-        <div className="flex flex-wrap gap-2">
+        <ol className="space-y-1">
           {stats.upstreams.map((u, idx) => (
-            <span
-              key={u}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 font-mono text-xs text-slate-200"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-              <span className="text-slate-400">#{idx + 1}</span> {u}
-            </span>
+            <li key={u} className="flex items-baseline gap-3 font-mono text-sm">
+              <span className="w-6 shrink-0 text-right tabular-nums text-muted">{idx + 1}.</span>
+              <span className="break-all text-ink">{u}</span>
+            </li>
           ))}
-        </div>
+        </ol>
       </section>
     </div>
   );
@@ -102,9 +98,11 @@ export default function DashboardTab({ stats }: { stats: DashboardStats }) {
 
 function TimelineChart({ timeline }: { timeline: DashboardStats['timeline'] }) {
   const maxVal = Math.max(...timeline.map((b) => b.total), 1);
+  const total = timeline.reduce((n, b) => n + b.total, 0);
+  const blocked = timeline.reduce((n, b) => n + b.blocked, 0);
   return (
-    <div className="relative">
-      {/* Subtle Y-axis gridlines */}
+    <div className="relative flex min-h-[12rem] flex-1 flex-col">
+      {/* Recessive y-axis gridlines */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-x-0 top-0 bottom-6 flex flex-col justify-between"
@@ -112,42 +110,54 @@ function TimelineChart({ timeline }: { timeline: DashboardStats['timeline'] }) {
         {[maxVal, Math.round(maxVal / 2), 0].map((tick, idx) => (
           <div
             key={idx}
-            className="flex items-center gap-2 border-b border-dashed border-slate-800/80 pb-0.5 text-[10px] text-slate-400"
+            className="flex items-center gap-2 border-b border-line/70 pb-0.5 text-xs text-muted"
           >
-            <span className="w-7 text-right font-mono">{tick}</span>
+            <span className="w-10 text-right font-mono tabular-nums">{formatCount(tick)}</span>
           </div>
         ))}
       </div>
 
       <div
         role="img"
-        aria-label={`Anfragen pro Stunde: ${timeline.reduce((n, b) => n + b.total, 0)} gesamt, ${timeline.reduce((n, b) => n + b.blocked, 0)} blockiert`}
-        className="ml-9 flex h-44 items-end gap-1.5 pt-2"
+        aria-label={`Anfragen pro Stunde: ${formatCount(total)} gesamt, ${formatCount(blocked)} blockiert`}
+        className="relative ml-12 flex flex-1 items-stretch gap-[3px] pt-2"
       >
         {timeline.map((bucket, idx) => {
-          const totalH = bucket.total > 0 ? Math.max((bucket.total / maxVal) * 100, 6) : 2;
+          const totalH = bucket.total > 0 ? Math.max((bucket.total / maxVal) * 100, 4) : 1;
           const blockedPct = bucket.total > 0 ? (bucket.blocked / bucket.total) * 100 : 0;
+          const allowedPct = 100 - blockedPct;
           const label = bucket.hour.slice(11, 16);
           const showTick = idx % 3 === 0 || idx === timeline.length - 1;
           return (
             <div
               key={bucket.hour}
-              className="group flex flex-1 flex-col items-center gap-1.5"
-              title={`${bucket.hour}: ${bucket.total} gesamt, ${bucket.blocked} blockiert`}
+              className="flex flex-1 flex-col items-center gap-1.5"
+              title={`${label} UTC: ${formatCount(bucket.total)} gesamt, ${formatCount(bucket.blocked)} blockiert`}
             >
-              <div className="flex h-36 w-full items-end justify-center">
-                <div
-                  className={`flex w-full max-w-[24px] flex-col justify-end overflow-hidden rounded-t transition-all ${
-                    bucket.total > 0 ? 'bg-sky-500/80' : 'bg-slate-800/60'
-                  }`}
-                  style={{ height: `${totalH}%` }}
-                >
-                  {bucket.blocked > 0 && (
-                    <div className="w-full bg-rose-500/90" style={{ height: `${blockedPct}%` }} />
-                  )}
-                </div>
+              <div className="flex w-full flex-1 items-end justify-center">
+                {bucket.total > 0 ? (
+                  <div
+                    className="flex w-full max-w-[18px] flex-col justify-end gap-[2px]"
+                    style={{ height: `${totalH}%` }}
+                  >
+                    {allowedPct > 0 && (
+                      <div
+                        className="w-full rounded-t-sm bg-chart-1"
+                        style={{ flexGrow: allowedPct, flexBasis: 0, minHeight: 1 }}
+                      />
+                    )}
+                    {bucket.blocked > 0 && (
+                      <div
+                        className={`w-full bg-signal ${allowedPct > 0 ? '' : 'rounded-t-sm'}`}
+                        style={{ flexGrow: blockedPct, flexBasis: 0, minHeight: 1 }}
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <div className="h-px w-full max-w-[18px] bg-line" />
+                )}
               </div>
-              <span className="h-4 text-[10px] font-mono text-slate-400">
+              <span className="h-4 font-mono text-xs tabular-nums text-muted">
                 {showTick ? label : ''}
               </span>
             </div>
@@ -158,57 +168,65 @@ function TimelineChart({ timeline }: { timeline: DashboardStats['timeline'] }) {
   );
 }
 
-function KpiCard({
+function Kpi({
   title,
   value,
   sub,
-  icon,
+  extra,
+  valueClass = 'text-ink',
 }: {
   title: string;
   value: string;
   sub: string;
-  icon: React.ReactNode;
+  extra?: string;
+  valueClass?: string;
 }) {
   return (
-    <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-      <div className="flex items-center justify-between">
-        <span className="text-xs font-medium uppercase tracking-wider text-slate-400">{title}</span>
-        {icon}
-      </div>
-      <div className="mt-2 text-2xl font-semibold tracking-tight text-slate-50">{value}</div>
-      <div className="mt-1 text-xs text-slate-400">{sub}</div>
+    <div className="bg-surface px-4 py-3">
+      <dt className="text-sm text-muted">{title}</dt>
+      <dd className="mt-1 flex flex-wrap items-baseline gap-x-2">
+        <span
+          className={`whitespace-nowrap font-mono text-2xl font-medium tabular-nums ${valueClass}`}
+        >
+          {value}
+        </span>
+        {extra && (
+          <span className="whitespace-nowrap font-mono text-sm tabular-nums text-muted">
+            {extra}
+          </span>
+        )}
+      </dd>
+      <dd className="mt-0.5 text-sm text-muted">{sub}</dd>
     </div>
   );
 }
 
-function TopListCard({
+function TopList({
   title,
   items,
-  accent,
+  countClass = 'text-ink',
 }: {
   title: string;
   items: { label: string; count: number }[];
-  accent: string;
+  countClass?: string;
 }) {
   return (
-    <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-      <h3 className="mb-3 text-sm font-semibold uppercase tracking-wider text-slate-400">
-        {title}
-      </h3>
+    <section className="min-w-0 p-4">
+      <h3 className="mb-2 text-sm font-semibold text-ink">{title}</h3>
       {items.length === 0 ? (
-        <p className="py-4 text-xs text-slate-400">Noch keine Daten</p>
+        <p className="py-2 text-sm text-muted">Noch keine Daten</p>
       ) : (
-        <ul className="space-y-2">
+        <ul className="space-y-1.5">
           {items.map((item) => (
-            <li key={item.label} className="flex items-center justify-between gap-2 text-xs">
-              <span className="truncate font-mono text-slate-200">{item.label}</span>
-              <span className={`font-semibold ${accent}`}>
-                {item.count.toLocaleString('de-DE')}
+            <li key={item.label} className="flex items-baseline justify-between gap-3 text-sm">
+              <span className="truncate font-mono text-ink">{item.label}</span>
+              <span className={`shrink-0 font-mono tabular-nums ${countClass}`}>
+                {formatCount(item.count)}
               </span>
             </li>
           ))}
         </ul>
       )}
-    </div>
+    </section>
   );
 }

@@ -2,12 +2,67 @@
 @tailwind components;
 @tailwind utilities;
 
+/*
+ * "Papier & Tinte" design tokens. Values are RGB channels so Tailwind can add
+ * alpha (e.g. `bg-brand/10`). Dark mode follows the system setting.
+ *
+ * Light-mode signal/ok/warn are a touch darker than the brand sheet
+ * (#C8552A / #3E7B57 / #9A6A00) so that small text on paper and surface
+ * reaches WCAG AA (>= 4.5:1).
+ * chart-1..4: extra series colours for upstream / local DNS / bypass / error,
+ * checked for colour-blind separation next to signal (blocked) and brand (cache).
+ */
 :root {
-  color-scheme: dark;
+  color-scheme: light;
+  --paper: 244 241 234; /* #F4F1EA */
+  --surface: 251 250 246; /* #FBFAF6 */
+  --ink: 29 28 43; /* #1D1C2B */
+  --muted: 108 106 116; /* #6C6A74 */
+  --line: 221 216 204; /* #DDD8CC */
+  --brand: 58 52 112; /* #3A3470 */
+  --brand-contrast: 255 255 255; /* #FFFFFF */
+  --signal: 184 76 36; /* #B84C24 */
+  --ok: 58 117 82; /* #3A7552 */
+  --warn: 143 98 0; /* #8F6200 */
+  --danger: 179 38 30; /* #B3261E */
+  --chart-1: 79 127 196; /* #4F7FC4 */
+  --chart-2: 47 146 119; /* #2F9277 */
+  --chart-3: 169 126 31; /* #A97E1F */
+  --chart-4: 95 93 104; /* #5F5D68 */
 }
 
-/* Visible keyboard focus for every interactive element (inputs additionally change border colour). */
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --paper: 21 20 28; /* #15141C */
+    --surface: 30 29 39; /* #1E1D27 */
+    --ink: 236 232 223; /* #ECE8DF */
+    --muted: 154 150 163; /* #9A96A3 */
+    --line: 46 44 56; /* #2E2C38 */
+    --brand: 169 158 245; /* #A99EF5 */
+    --brand-contrast: 21 20 28; /* #15141C */
+    --signal: 233 128 90; /* #E9805A */
+    --ok: 111 179 138; /* #6FB38A */
+    --warn: 224 178 79; /* #E0B24F */
+    --danger: 242 145 138; /* #F2918A */
+    --chart-1: 58 130 200; /* #3A82C8 */
+    --chart-2: 79 176 140; /* #4FB08C */
+    --chart-3: 217 174 94; /* #D9AE5E */
+    --chart-4: 110 106 120; /* #6E6A78 */
+  }
+}
+
+@layer base {
+  body {
+    @apply bg-paper font-sans text-ink antialiased;
+  }
+  ::selection {
+    background-color: rgb(var(--brand) / 0.2);
+  }
+}
+
+/* Visible keyboard focus for every interactive element. */
 :focus-visible {
-  outline: 2px solid theme('colors.emerald.400');
+  outline: 2px solid rgb(var(--brand));
   outline-offset: 2px;
 }
