@@ -1,6 +1,6 @@
 # DNS Blocker – Roadmap
 
-Status: **all phases implemented (2026-12-11)**; review fixes in progress. The detailed task tables below are the original plan; this section is the current state.
+Status: **all phases implemented and all review findings fixed (2026-12-11)**; tagged `v0.1.0` locally (not published). The detailed task tables below are the original plan; this section is the current state.
 
 ## Current status
 
@@ -20,11 +20,11 @@ Status: **all phases implemented (2026-12-11)**; review fixes in progress. The d
 | # | Severity | Finding | Status |
 | :-- | :--- | :--- | :--- |
 | R1 | High | Login/setup/password-change throttle bypass via parallel requests | ✅ Fixed: atomic `try_acquire` counts attempts before the password check (50 parallel logins → 5×401, 45×429) |
-| R2 | Medium-high | UDP upstream reply accepted on client-chosen ID only → cache poisoning | Fix in progress (core) |
-| R3 | Medium | Answers shaped by one client's flags (TC, RD=0, CD=1) cached for all; refresh reuses client packet | Fix in progress (core) |
+| R2 | Medium-high | UDP upstream reply accepted on client-chosen ID only → cache poisoning | ✅ Fixed: random 16-bit ID per UDP attempt; replies need QR=1, matching ID and question (also checked for DoH/DoQ) |
+| R3 | Medium | Answers shaped by one client's flags (TC, RD=0, CD=1) cached for all; refresh reuses client packet | ✅ Fixed: cache only RD=1/CD=0/class IN; never TC=1; negative TTL from SOA; refresh queries normalized |
 | R4 | Medium | Live-query WebSocket survives logout / password change | ✅ Fixed: session re-checked every 30 s, socket closed (1008) when revoked |
-| R5 | Medium | Cache bounded by entries, not bytes (memory exhaustion on a Pi) | Fix in progress (core) |
-| R6 | Low | Huge serve-stale window overflows and panics | CLI cap (7 days) ✅; core clamp in progress |
+| R5 | Medium | Cache bounded by entries, not bytes (memory exhaustion on a Pi) | ✅ Fixed: replies > 8 KiB not cached; 32 MiB byte budget; DoH bodies > 64 KiB rejected |
+| R6 | Low | Huge serve-stale window overflows and panics | ✅ Fixed: CLI rejects > 7 days; core clamps and uses saturating math |
 | R7 | Low | Approving a non-pending bypass request creates duplicates | ✅ Fixed: approve/reject only on pending requests, else 409; UI explains and reloads |
 | R8 | Low | IPv6: IPv4-mapped addresses and /64 rotation vs throttle keys | ✅ Fixed: canonical IPv4 for mapped addresses; IPv6 throttle keys grouped by /64 |
 | R9 | Low | Live stream ends when the client lags behind | ✅ Fixed: lagging stream skips ahead instead of disconnecting |
@@ -206,3 +206,12 @@ Reserved for the idea you mentioned. We'll scope it at the review after Phase 5,
 - The Security & QA role reviews every phase's changes before the review gate.
 - Each review gate is a short written summary from me: what changed, what's verified, what's not, and the open decisions.
 - Books for reference are indexed locally (`~/book-index/`). Team leads cite the relevant chapter when a task uses a pattern from one.
+
+## Follow-ups (not blocking v0.1.0)
+
+- **EDNS DO bit:** on a cache miss the client's own packet is forwarded; if a client sets DO, the reply including RRSIGs is cached for everyone. Harmless for normal clients, but strictly the DO bit should be part of the cache key or stripped on forward.
+- **Cached TTLs don't count down:** a cache hit returns the original TTL instead of the remaining one (pre-existing behaviour).
+- **SERVFAIL ends failover:** a SERVFAIL from the first upstream is returned instead of trying the next one (pinned by a test; change if wanted).
+- **`chrono` is flagged unmaintained** by RustSec (warning only, no vulnerability).
+- **Needs GitHub / Linux:** first CI run, `v0.1.0-rc1` release dry run, Docker image build (incl. setcap and port 53 as non-root), systemd unit on a real host or Pi.
+
