@@ -112,7 +112,8 @@ struct FailureRecord {
     locked_until: Option<std::time::Instant>,
 }
 
-/// In-memory per-client throttle for failed admin logins (brute-force protection).
+/// In-memory per-client throttle for admin credential checks (brute-force
+/// protection). Every attempt counts up front; a correct credential resets.
 #[derive(Default)]
 pub struct LoginThrottle {
     records: std::sync::Mutex<std::collections::HashMap<String, FailureRecord>>,
@@ -123,17 +124,15 @@ impl LoginThrottle {
         Self::default()
     }
 
-    /// Returns `true` if the client may attempt a login right now.
-    pub fn is_allowed(&self, key: &str, now: std::time::Instant) -> bool {
-        let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
-        match records.get(key).and_then(|r| r.locked_until) {
-            Some(until) => now >= until,
-            None => true,
-        }
-    }
-
-    /// Record a failed attempt; starts a lockout once the limit is reached.
-    pub fn record_failure(&self, key: &str, now: std::time::Instant) {
+    /// Atomically check the throttle and count an attempt for `key`.
+    ///
+    /// Returns `false` (caller answers 429) while the client is locked out.
+    /// Otherwise the attempt is counted *before* the caller does the slow
+    /// credential check, so parallel requests cannot all slip past the limit
+    /// while earlier ones are still verifying: at most `LOGIN_MAX_FAILURES`
+    /// attempts are let through per window. Reaching the limit starts the
+    /// lockout. Call [`reset`](Self::reset) once the credential was correct.
+    pub fn try_acquire(&self, key: &str, now: std::time::Instant) -> bool {
         let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
         // Drop stale entries so the map cannot grow without bound.
         records.retain(|_, r| {
@@ -141,19 +140,26 @@ impl LoginThrottle {
                 || now.duration_since(r.window_start) < LOGIN_WINDOW
         });
 
-        let entry = records.entry(key.to_string()).or_insert(FailureRecord {
+        let fresh = FailureRecord {
             failures: 0,
             window_start: now,
             locked_until: None,
-        });
-        if now.duration_since(entry.window_start) >= LOGIN_WINDOW {
-            entry.failures = 0;
-            entry.window_start = now;
+        };
+        let entry = records.entry(key.to_string()).or_insert(fresh);
+        match entry.locked_until {
+            Some(until) if now < until => return false,
+            Some(_) => *entry = fresh,
+            None if now.duration_since(entry.window_start) >= LOGIN_WINDOW => *entry = fresh,
+            None => {}
+        }
+        if entry.failures >= LOGIN_MAX_FAILURES {
+            return false;
         }
         entry.failures += 1;
         if entry.failures >= LOGIN_MAX_FAILURES {
             entry.locked_until = Some(now + LOGIN_LOCKOUT);
         }
+        true
     }
 
     /// Clear all failure state for a client after a successful login.
@@ -174,12 +180,10 @@ mod throttle_tests {
     fn allows_attempts_until_limit_then_locks() {
         let t = LoginThrottle::new();
         let now = Instant::now();
-        for _ in 0..LOGIN_MAX_FAILURES - 1 {
-            t.record_failure("1.2.3.4", now);
-            assert!(t.is_allowed("1.2.3.4", now));
+        for _ in 0..LOGIN_MAX_FAILURES {
+            assert!(t.try_acquire("1.2.3.4", now));
         }
-        t.record_failure("1.2.3.4", now);
-        assert!(!t.is_allowed("1.2.3.4", now));
+        assert!(!t.try_acquire("1.2.3.4", now));
     }
 
     #[test]
@@ -187,10 +191,10 @@ mod throttle_tests {
         let t = LoginThrottle::new();
         let now = Instant::now();
         for _ in 0..LOGIN_MAX_FAILURES {
-            t.record_failure("1.2.3.4", now);
+            t.try_acquire("1.2.3.4", now);
         }
-        assert!(!t.is_allowed("1.2.3.4", now));
-        assert!(t.is_allowed("5.6.7.8", now));
+        assert!(!t.try_acquire("1.2.3.4", now));
+        assert!(t.try_acquire("5.6.7.8", now));
     }
 
     #[test]
@@ -198,32 +202,54 @@ mod throttle_tests {
         let t = LoginThrottle::new();
         let now = Instant::now();
         for _ in 0..LOGIN_MAX_FAILURES {
-            t.record_failure("1.2.3.4", now);
+            t.try_acquire("1.2.3.4", now);
         }
-        assert!(t.is_allowed("1.2.3.4", now + LOGIN_LOCKOUT));
+        assert!(!t.try_acquire("1.2.3.4", now + LOGIN_LOCKOUT - Duration::from_secs(1)));
+        assert!(t.try_acquire("1.2.3.4", now + LOGIN_LOCKOUT));
     }
 
     #[test]
-    fn failures_outside_window_do_not_accumulate() {
+    fn attempts_outside_window_do_not_accumulate() {
         let t = LoginThrottle::new();
         let start = Instant::now();
         for _ in 0..LOGIN_MAX_FAILURES - 1 {
-            t.record_failure("1.2.3.4", start);
+            assert!(t.try_acquire("1.2.3.4", start));
         }
-        // Next failure arrives after the window has rolled over: counter restarts
-        t.record_failure("1.2.3.4", start + LOGIN_WINDOW + Duration::from_secs(1));
-        assert!(t.is_allowed("1.2.3.4", start + LOGIN_WINDOW + Duration::from_secs(1)));
+        // The window has rolled over: the counter restarts
+        let later = start + LOGIN_WINDOW + Duration::from_secs(1);
+        for _ in 0..LOGIN_MAX_FAILURES {
+            assert!(t.try_acquire("1.2.3.4", later));
+        }
+        assert!(!t.try_acquire("1.2.3.4", later));
     }
 
     #[test]
-    fn reset_clears_failures() {
+    fn reset_clears_attempts() {
         let t = LoginThrottle::new();
         let now = Instant::now();
         for _ in 0..LOGIN_MAX_FAILURES {
-            t.record_failure("1.2.3.4", now);
+            t.try_acquire("1.2.3.4", now);
         }
         t.reset("1.2.3.4");
-        assert!(t.is_allowed("1.2.3.4", now));
+        assert!(t.try_acquire("1.2.3.4", now));
+    }
+
+    #[test]
+    fn concurrent_attempts_cannot_exceed_limit() {
+        let t = std::sync::Arc::new(LoginThrottle::new());
+        let now = Instant::now();
+        let handles: Vec<_> = (0..64)
+            .map(|_| {
+                let t = t.clone();
+                std::thread::spawn(move || t.try_acquire("1.2.3.4", now))
+            })
+            .collect();
+        let granted = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(granted, LOGIN_MAX_FAILURES as usize);
     }
 }
 

@@ -348,22 +348,48 @@ fn non_empty(value: Option<String>) -> Option<String> {
 /// enabled `--trust-proxy-headers` AND the TCP peer is loopback (a local
 /// reverse proxy). Otherwise any local process could spoof its address and
 /// sidestep the login throttle and per-IP limits.
+///
+/// The address is canonicalised: on a dual-stack listener IPv4 clients
+/// arrive as `::ffff:a.b.c.d`, which would not match ARP entries, DNS-side
+/// client IPs or bypasses, so they are reported as plain IPv4.
 fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr, trust_proxy_headers: bool) -> String {
-    if trust_proxy_headers && peer.ip().is_loopback() {
+    client_ip_addr(headers, peer, trust_proxy_headers)
+        .to_canonical()
+        .to_string()
+}
+
+fn client_ip_addr(headers: &HeaderMap, peer: SocketAddr, trust_proxy_headers: bool) -> IpAddr {
+    // `to_canonical` so a loopback proxy on `::ffff:127.0.0.1` counts too.
+    if trust_proxy_headers && peer.ip().to_canonical().is_loopback() {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(first) = xff.split(',').next() {
                 if let Ok(ip) = first.trim().parse::<IpAddr>() {
-                    return ip.to_string();
+                    return ip;
                 }
             }
         }
         if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
             if let Ok(ip) = xri.trim().parse::<IpAddr>() {
-                return ip.to_string();
+                return ip;
             }
         }
     }
-    peer.ip().to_string()
+    peer.ip()
+}
+
+/// Key for the login throttle and per-client rate limits. IPv4 addresses
+/// are used as-is; native IPv6 addresses are grouped by their /64, since one
+/// client typically controls a whole /64 and could otherwise rotate through
+/// addresses for fresh quotas.
+fn throttle_key(client_ip: &str) -> String {
+    match client_ip.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V6(v6)) => {
+            let prefix = u128::from(v6) & !((1u128 << 64) - 1);
+            format!("{}/64", Ipv6Addr::from(prefix))
+        }
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Err(_) => client_ip.to_string(),
+    }
 }
 
 // --- Health ---
@@ -487,12 +513,6 @@ async fn auth_setup(
     headers: HeaderMap,
     Json(payload): Json<AuthSetupPayload>,
 ) -> Result<Response, AppError> {
-    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
-    let now = std::time::Instant::now();
-    if !state.login_throttle.is_allowed(&throttle_key, now) {
-        return Err(StatusCode::TOO_MANY_REQUESTS.into());
-    }
-
     let existing = state
         .db
         .call(|db| db.get_setting("admin_password_hash"))
@@ -500,13 +520,26 @@ async fn auth_setup(
     if existing.is_some() {
         return Err(StatusCode::CONFLICT.into());
     }
+
+    let throttle_key = throttle_key(&extract_client_ip(
+        &headers,
+        peer,
+        state.trust_proxy_headers,
+    ));
+    // Counts the attempt up front; reset below once the token is correct.
+    if !state
+        .login_throttle
+        .try_acquire(&throttle_key, std::time::Instant::now())
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
+    }
     // First-run takeover protection: only someone who can read the server log
     // (and therefore the one-time token) may set the initial admin password.
     if !state.setup_token.verify(&payload.setup_token) {
-        state.login_throttle.record_failure(&throttle_key, now);
         warn!("Rejected admin setup from {throttle_key}: missing or invalid setup token");
         return Err(StatusCode::FORBIDDEN.into());
     }
+    state.login_throttle.reset(&throttle_key);
     if payload.password.len() < MIN_PASSWORD_LEN {
         return Err(StatusCode::BAD_REQUEST.into());
     }
@@ -518,7 +551,6 @@ async fn auth_setup(
         .call(move |db| db.set_setting("admin_password_hash", &hash))
         .await?;
     state.setup_token.consume();
-    state.login_throttle.reset(&throttle_key);
 
     new_session_response(&state, "Admin-Passwort eingerichtet").await
 }
@@ -529,9 +561,17 @@ async fn auth_login(
     headers: HeaderMap,
     Json(payload): Json<AuthPasswordPayload>,
 ) -> Result<Response, AppError> {
-    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
-    let now = std::time::Instant::now();
-    if !state.login_throttle.is_allowed(&throttle_key, now) {
+    let throttle_key = throttle_key(&extract_client_ip(
+        &headers,
+        peer,
+        state.trust_proxy_headers,
+    ));
+    // Counts the attempt before the slow PBKDF2 check, so concurrent requests
+    // cannot all pass the limit; a correct password resets it below.
+    if !state
+        .login_throttle
+        .try_acquire(&throttle_key, std::time::Instant::now())
+    {
         return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
@@ -542,7 +582,6 @@ async fn auth_login(
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
     if !check_password(payload.password, stored).await? {
-        state.login_throttle.record_failure(&throttle_key, now);
         return Err(StatusCode::UNAUTHORIZED.into());
     }
     state.login_throttle.reset(&throttle_key);
@@ -583,13 +622,20 @@ async fn admin_change_password(
 ) -> Result<Response, AppError> {
     ensure_admin(&state, &headers).await?;
 
-    let throttle_key = extract_client_ip(&headers, peer, state.trust_proxy_headers);
-    let now = std::time::Instant::now();
-    if !state.login_throttle.is_allowed(&throttle_key, now) {
-        return Err(StatusCode::TOO_MANY_REQUESTS.into());
-    }
     if payload.new_password.len() < MIN_PASSWORD_LEN {
         return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let throttle_key = throttle_key(&extract_client_ip(
+        &headers,
+        peer,
+        state.trust_proxy_headers,
+    ));
+    // Counts the attempt before the slow PBKDF2 check (see `auth_login`).
+    if !state
+        .login_throttle
+        .try_acquire(&throttle_key, std::time::Instant::now())
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
     let stored = state
@@ -598,7 +644,6 @@ async fn admin_change_password(
         .await?
         .ok_or(StatusCode::FORBIDDEN)?;
     if !check_password(payload.current_password, stored).await? {
-        state.login_throttle.record_failure(&throttle_key, now);
         warn!("Rejected admin password change from {throttle_key}: wrong current password");
         return Err(StatusCode::FORBIDDEN.into());
     }
@@ -683,7 +728,7 @@ async fn create_bypass_request(
     let client_ip = extract_client_ip(&headers, peer, state.trust_proxy_headers);
     if !state
         .bypass_request_limiter
-        .try_acquire(&client_ip, std::time::Instant::now())
+        .try_acquire(&throttle_key(&client_ip), std::time::Instant::now())
     {
         warn!("Bypass request rate limit hit for {client_ip}");
         return Err(StatusCode::TOO_MANY_REQUESTS.into());
@@ -1057,19 +1102,17 @@ async fn admin_approve_bypass_request(
     let bypass = state
         .db
         .call(move |db| {
-            let bypass = db.create_bypass(
-                Some(&r.client_ip),
-                r.client_mac.as_deref(),
-                r.device_name.as_deref(),
-                r.reason.as_deref(),
-                "request",
-                expires_at,
-            )?;
-            db.decide_bypass_request(id, "approved", admin_note.as_deref())?;
+            // Only a pending request can be approved (atomically), so a
+            // double click or a stale admin view cannot create a second bypass.
+            let Some(bypass) = db.approve_bypass_request(&r, admin_note.as_deref(), expires_at)?
+            else {
+                return Ok(None);
+            };
             sync_bypasses(db, &bypass_mgr)?;
-            Ok(bypass)
+            Ok(Some(bypass))
         })
-        .await?;
+        .await?
+        .ok_or(StatusCode::CONFLICT)?;
     info!(
         "Approved bypass request #{} -> bypass #{} for IP {} (MAC: {:?}) for {} min",
         id, bypass.id, req.client_ip, req.client_mac, minutes
@@ -1091,10 +1134,14 @@ async fn admin_reject_bypass_request(
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let admin_note = non_empty(payload.admin_note);
-    state
+    let rejected = state
         .db
-        .call(move |db| db.decide_bypass_request(id, "rejected", admin_note.as_deref()))
+        .call(move |db| db.reject_bypass_request(id, admin_note.as_deref()))
         .await?;
+    if !rejected {
+        // Already approved or rejected.
+        return Err(StatusCode::CONFLICT.into());
+    }
 
     Ok(Json(ActionResult {
         ok: true,
@@ -1400,20 +1447,109 @@ async fn ws_handler(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, AppError> {
     ensure_admin(&state, &headers).await?;
+    // ensure_admin succeeded, so a token is present.
+    let token = extract_session_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     match ws {
-        Ok(ws) => Ok(ws.on_upgrade(move |socket| handle_ws(socket, state))),
+        Ok(ws) => Ok(ws.on_upgrade(move |socket| handle_ws(socket, state, token))),
         Err(rejection) => Ok(rejection.into_response()),
     }
 }
 
-async fn handle_ws(mut socket: WebSocket, state: AppState) {
-    let mut rx = state.dns_server.subscribe();
-    while let Ok(ev) = rx.recv().await {
-        if let Ok(json) = serde_json::to_string(&ev) {
-            if socket.send(WsMessage::Text(json)).await.is_err() {
-                break;
-            }
+/// How often an open live stream re-checks its admin session, so logout or
+/// a password change (which revokes all sessions) also ends open streams.
+const WS_SESSION_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `true` while `token` is a valid admin session. A database error counts as
+/// invalid: the client reconnects and is re-authenticated at the upgrade.
+async fn session_is_valid(state: &AppState, token: &str) -> bool {
+    let token = token.to_string();
+    match state.db.call(move |db| db.validate_session(&token)).await {
+        Ok(valid) => valid,
+        Err(e) => {
+            warn!("Session re-check for live stream failed: {e:#}");
+            false
         }
+    }
+}
+
+/// Where the live stream writes serialised query events.
+trait EventSink {
+    /// Send one message; `false` if the peer is gone.
+    async fn send_text(&mut self, text: String) -> bool;
+}
+
+impl EventSink for WebSocket {
+    async fn send_text(&mut self, text: String) -> bool {
+        self.send(WsMessage::Text(text)).await.is_ok()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamEnd {
+    /// The session was revoked or expired.
+    SessionInvalid,
+    /// The event channel closed (server shutting down).
+    ChannelClosed,
+    /// Sending failed: the client disconnected.
+    ClientGone,
+}
+
+/// Forward query events to `sink` until the session stops being valid, the
+/// channel closes or the client goes away. A slow client that lags behind
+/// the broadcast buffer skips the missed events instead of disconnecting.
+async fn stream_query_events<S, V, Fut>(
+    sink: &mut S,
+    mut rx: tokio::sync::broadcast::Receiver<dns_blocker_core::server::QueryEvent>,
+    recheck_every: std::time::Duration,
+    mut session_valid: V,
+) -> StreamEnd
+where
+    S: EventSink,
+    V: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    use tokio::sync::broadcast::error::RecvError;
+    let mut recheck =
+        tokio::time::interval_at(tokio::time::Instant::now() + recheck_every, recheck_every);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = recheck.tick() => {
+                if !session_valid().await {
+                    return StreamEnd::SessionInvalid;
+                }
+            }
+            ev = rx.recv() => match ev {
+                Ok(ev) => {
+                    if let Ok(json) = serde_json::to_string(&ev) {
+                        if !sink.send_text(json).await {
+                            return StreamEnd::ClientGone;
+                        }
+                    }
+                }
+                Err(RecvError::Lagged(n)) => {
+                    tracing::debug!("Live stream client lagged; skipped {n} query events");
+                }
+                Err(RecvError::Closed) => return StreamEnd::ChannelClosed,
+            },
+        }
+    }
+}
+
+async fn handle_ws(mut socket: WebSocket, state: AppState, token: String) {
+    let rx = state.dns_server.subscribe();
+    let end = stream_query_events(&mut socket, rx, WS_SESSION_RECHECK, || {
+        session_is_valid(&state, &token)
+    })
+    .await;
+    if end == StreamEnd::SessionInvalid {
+        // 1008 = policy violation: the session is no longer authorised.
+        let _ = socket
+            .send(WsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1008,
+                reason: "session expired".into(),
+            })))
+            .await;
     }
 }
 
@@ -2052,6 +2188,126 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_parallel_logins_cannot_bypass_throttle() {
+        let (state, _token) = test_app_state();
+        state
+            .db
+            .set_setting(
+                "admin_password_hash",
+                &hash_password("right-secret").unwrap(),
+            )
+            .unwrap();
+        let app = build_router(state);
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..50 {
+            let app = app.clone();
+            tasks.spawn(async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .extension(ConnectInfo(SocketAddr::from(([192, 168, 1, 66], 40000))))
+                    .body(Body::from(r#"{"password":"guess"}"#))
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            });
+        }
+        let mut verified = 0;
+        let mut throttled = 0;
+        while let Some(status) = tasks.join_next().await {
+            match status.unwrap() {
+                StatusCode::UNAUTHORIZED => verified += 1,
+                StatusCode::TOO_MANY_REQUESTS => throttled += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        // Only LOGIN_MAX_FAILURES requests ever reach the password check
+        assert_eq!(verified, crate::auth::LOGIN_MAX_FAILURES);
+        assert_eq!(throttled, 50 - crate::auth::LOGIN_MAX_FAILURES);
+    }
+
+    fn decide_request(token: &str, id: i64, action: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/admin/bypass-requests/{id}/{action}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .body(Body::from("{}"))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_bypass_request_can_be_decided_only_once() {
+        let (state, token) = test_app_state();
+        let app = build_router(state.clone());
+        let new_request = |db: &Database| {
+            db.create_bypass_request("192.168.1.30", None, false, None, None, 30)
+                .unwrap()
+                .id
+        };
+
+        // Approving twice: the second click is a conflict, one bypass only
+        let id = new_request(&state.db);
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "approve"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "approve"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(state.db.list_active_bypasses().unwrap().len(), 1);
+        // ...and an approved request cannot be rejected afterwards
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "reject"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // A rejected request can neither be approved nor rejected again
+        let id = new_request(&state.db);
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "reject"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "approve"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp = app
+            .clone()
+            .oneshot(decide_request(&token, id, "reject"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(state.db.list_active_bypasses().unwrap().len(), 1);
+        assert_eq!(
+            state.db.get_bypass_request(id).unwrap().unwrap().status,
+            "rejected"
+        );
+
+        // Unknown request -> 404
+        let resp = app
+            .oneshot(decide_request(&token, 9999, "approve"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn test_bypass_request_rate_limit_per_ip() {
         let (state, _token) = test_app_state();
@@ -2067,10 +2323,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK, "request {i}");
             // Decide it so the separate 3-pending cap never triggers
             let id = json_body(resp).await["id"].as_i64().unwrap();
-            state
-                .db
-                .decide_bypass_request(id, "rejected", None)
-                .unwrap();
+            state.db.reject_bypass_request(id, None).unwrap();
         }
 
         let resp = app
@@ -2130,6 +2383,77 @@ mod tests {
         let mut bad = HeaderMap::new();
         bad.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
         assert_eq!(extract_client_ip(&bad, loopback, true), "127.0.0.1");
+    }
+
+    #[test]
+    fn test_extract_client_ip_canonicalises_ipv4_mapped() {
+        let headers = HeaderMap::new();
+        let mapped: SocketAddr = "[::ffff:192.168.1.20]:5000".parse().unwrap();
+        assert_eq!(extract_client_ip(&headers, mapped, false), "192.168.1.20");
+        let v6: SocketAddr = "[2001:db8::1]:5000".parse().unwrap();
+        assert_eq!(extract_client_ip(&headers, v6, false), "2001:db8::1");
+
+        // A mapped loopback proxy is still trusted, and mapped forwarded
+        // addresses are canonicalised as well
+        let mut xff = HeaderMap::new();
+        xff.insert("x-forwarded-for", "::ffff:203.0.113.9".parse().unwrap());
+        let mapped_lo: SocketAddr = "[::ffff:127.0.0.1]:5000".parse().unwrap();
+        assert_eq!(extract_client_ip(&xff, mapped_lo, true), "203.0.113.9");
+    }
+
+    #[test]
+    fn test_throttle_key_groups_ipv6_by_64() {
+        assert_eq!(throttle_key("192.168.1.20"), "192.168.1.20");
+        assert_eq!(throttle_key("::ffff:192.168.1.20"), "192.168.1.20");
+        assert_eq!(throttle_key("2001:db8:1:2:aaaa::1"), "2001:db8:1:2::/64");
+        assert_eq!(
+            throttle_key("2001:db8:1:2:ffff:ffff:ffff:ffff"),
+            throttle_key("2001:db8:1:2::1")
+        );
+        assert_ne!(
+            throttle_key("2001:db8:1:2::1"),
+            throttle_key("2001:db8:1:3::1")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_login_throttle_shared_across_ipv6_64() {
+        let (state, _token) = test_app_state();
+        state
+            .db
+            .set_setting(
+                "admin_password_hash",
+                &hash_password("right-secret").unwrap(),
+            )
+            .unwrap();
+        let app = build_router(state);
+        let login = |peer: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+                .body(Body::from(r#"{"password":"guess"}"#))
+                .unwrap()
+        };
+        // Every guess comes from a different address in the same /64
+        for i in 0..crate::auth::LOGIN_MAX_FAILURES {
+            let resp = app
+                .clone()
+                .oneshot(login(&format!("[2001:db8::{:x}]:4000", i + 1)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let resp = app
+            .clone()
+            .oneshot(login("[2001:db8::beef]:4000"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        // Another /64 is unaffected
+        let resp = app.oneshot(login("[2001:db8:0:1::1]:4000")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     async fn public_me_ip(state: AppState) -> serde_json::Value {
@@ -2235,6 +2559,77 @@ mod tests {
         );
         let resp = app.oneshot(req).await.unwrap();
         assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[derive(Default)]
+    struct VecSink(Vec<String>);
+
+    impl EventSink for VecSink {
+        async fn send_text(&mut self, text: String) -> bool {
+            self.0.push(text);
+            true
+        }
+    }
+
+    fn query_event(domain: &str) -> QueryEvent {
+        QueryEvent {
+            timestamp: Utc::now(),
+            client_ip: "192.168.1.10".into(),
+            client_mac: None,
+            domain: domain.into(),
+            query_type: "A".into(),
+            status: QueryStatus::Forwarded,
+            upstream: None,
+            latency_ms: 1.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_session_is_valid_follows_revocation() {
+        let (state, token) = test_app_state();
+        assert!(session_is_valid(&state, &token).await);
+        state.db.delete_session(&token).unwrap();
+        assert!(!session_is_valid(&state, &token).await);
+    }
+
+    #[tokio::test]
+    async fn test_live_stream_ends_when_session_revoked() {
+        let (state, token) = test_app_state();
+        let (_tx, rx) = tokio::sync::broadcast::channel::<QueryEvent>(8);
+        let recheck = std::time::Duration::from_millis(20);
+        let st = state.clone();
+        let tk = token.clone();
+        let stream = tokio::spawn(async move {
+            let mut sink = VecSink::default();
+            stream_query_events(&mut sink, rx, recheck, || session_is_valid(&st, &tk)).await
+        });
+        // Several re-checks pass while the session is valid
+        tokio::time::sleep(recheck * 5).await;
+        assert!(!stream.is_finished());
+
+        // Logout revokes the session; the next re-check closes the stream
+        state.db.delete_session(&token).unwrap();
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), stream)
+            .await
+            .expect("stream should end after revocation")
+            .unwrap();
+        assert_eq!(end, StreamEnd::SessionInvalid);
+    }
+
+    #[tokio::test]
+    async fn test_live_stream_survives_lag() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<QueryEvent>(2);
+        // Overflow the buffer before the consumer reads: it lags by 2
+        for i in 0..4 {
+            tx.send(query_event(&format!("d{i}.example"))).unwrap();
+        }
+        drop(tx);
+        let mut sink = VecSink::default();
+        let end = stream_query_events(&mut sink, rx, WS_SESSION_RECHECK, || async { true }).await;
+        assert_eq!(end, StreamEnd::ChannelClosed);
+        // The two newest events still arrive after the lag
+        assert_eq!(sink.0.len(), 2);
+        assert!(sink.0[1].contains("d3.example"));
     }
 
     fn setup_request(body: &str) -> Request<Body> {
