@@ -16,7 +16,7 @@ anyhow.workspace = true
 axum = { version = "0.7", features = ["ws"] }
 tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors", "trace", "fs"] }
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rust-embed = "8.4"
 mime_guess = "2.0"
 chrono = { version = "0.4", features = ["serde"] }
