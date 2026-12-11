@@ -3,6 +3,31 @@ services:
     build: .
     container_name: dns-blocker
     restart: unless-stopped
+    # --------------------------------------------------------------------------
+    # Nicht-Root-Betrieb (seit Roadmap 3i):
+    # Der Prozess läuft im Image als Benutzer `dnsblocker` (UID/GID 10053).
+    # Port 53 funktioniert trotzdem:
+    #  - Bridge-Netz (`ports:`): Docker erlaubt im Container-Netz-Namespace
+    #    ohnehin das Binden von Ports < 1024 (ip_unprivileged_port_start=0).
+    #  - `network_mode: host`: Das Binary trägt die File-Capability
+    #    cap_net_bind_service. Dafür muss NET_BIND_SERVICE erlaubt bleiben
+    #    (siehe cap_add unten) und `no-new-privileges` darf NICHT gesetzt sein,
+    #    da der Kernel sonst File-Capabilities ignoriert.
+    #
+    # WICHTIG beim Update von einem älteren (Root-)Image: Ein bestehendes
+    # ./data-Verzeichnis bzw. Volume gehört noch root. Einmalig anpassen:
+    #    sudo chown -R 10053:10053 ./data
+    # (bei einem benannten Volume z. B.:
+    #    docker run --rm -v <volume>:/data alpine chown -R 10053:10053 /data)
+    # Sonst bricht der Start mit "permission denied" auf dns_blocker.db ab.
+    # --------------------------------------------------------------------------
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    # Nur im Bridge-Modus zusätzlich möglich (bricht Port 53 bei host-Netz):
+    # security_opt:
+    #   - no-new-privileges:true
     volumes:
       - ./data:/data
     environment:
