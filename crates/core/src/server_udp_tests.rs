@@ -156,3 +156,67 @@ async fn udp_upstream_failure_returns_servfail() {
     assert_eq!(resp.id(), 9);
     assert_eq!(resp.response_code(), ResponseCode::ServFail);
 }
+
+#[tokio::test]
+async fn metrics_count_every_outcome() {
+    let up = FakeUpstream::start(Behavior::answer_after(
+        [1, 2, 3, 4],
+        300,
+        std::time::Duration::from_millis(20),
+    ))
+    .await;
+    let dead = FakeUpstream::start(Behavior::Silent).await;
+    let ts = TestServer::start(&[&up]).await;
+    ts.filter.add_blocked("blocked.example");
+    ts.filter.add_blocked("bypass.example");
+
+    assert_eq!(ts.server.metrics(), crate::metrics::DnsMetrics::default());
+
+    ts.query("nas.home.", 1).await; // local
+    ts.query("blocked.example.", 2).await; // blocked
+    ts.query("fresh.example.", 3).await; // forwarded (miss)
+    ts.query("fresh.example.", 4).await; // cached (hit)
+    ts.query("fresh.example.", 5).await; // cached (hit)
+
+    ts.bypass.replace_all(vec![ClientBypass {
+        id: 1,
+        client_ip: Some("127.0.0.1".into()),
+        client_mac: None,
+        device_name: None,
+        reason: None,
+        created_by: "test".into(),
+        created_at: Utc::now(),
+        expires_at: None,
+    }]);
+    ts.query("bypass.example.", 6).await; // bypassed via upstream (miss)
+    ts.query("bypass.example.", 7).await; // bypassed via cache (hit)
+
+    // Swap to a dead upstream for an error.
+    ts.server.replace_upstream(Arc::new(
+        UpstreamResolver::new(&[dead.url()])
+            .unwrap()
+            .with_udp_timeout(std::time::Duration::from_millis(100)),
+    ));
+    ts.query("down.example.", 8).await; // error (miss)
+
+    let m = ts.server.metrics();
+    assert_eq!(m.total_queries, 8);
+    assert_eq!(m.local, 1);
+    assert_eq!(m.blocked, 1);
+    assert_eq!(m.forwarded, 1);
+    assert_eq!(m.cached, 2);
+    assert_eq!(m.bypassed, 2);
+    assert_eq!(m.errors, 1);
+    assert_eq!(m.cache_hits, 3);
+    assert_eq!(m.cache_misses, 3);
+    assert_eq!(
+        m.total_queries,
+        m.blocked + m.local + m.cached + m.forwarded + m.bypassed + m.errors
+    );
+    assert!(
+        m.upstream_latency_ms_avg >= 15.0,
+        "two upstream answers delayed 20ms each, got {}",
+        m.upstream_latency_ms_avg
+    );
+    assert_eq!((m.stale_served, m.prefetches), (0, 0));
+}

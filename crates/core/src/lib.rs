@@ -6,6 +6,7 @@ pub mod bypass;
 pub mod cache;
 pub mod filter;
 pub mod local_dns;
+pub mod metrics;
 pub mod server;
 pub mod upstream;
 

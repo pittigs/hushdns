@@ -3,6 +3,7 @@ use crate::bypass::BypassManager;
 use crate::cache::DnsCache;
 use crate::filter::FilterEngine;
 use crate::local_dns::LocalDnsStore;
+use crate::metrics::{bump, DnsMetrics, MetricsCounters};
 use crate::upstream::UpstreamResolver;
 use anyhow::Result;
 use arc_swap::ArcSwap;
@@ -49,6 +50,7 @@ pub struct DnsServer {
     arp: Arc<ArpTable>,
     local_dns: Arc<LocalDnsStore>,
     event_tx: broadcast::Sender<QueryEvent>,
+    metrics: Arc<MetricsCounters>,
 }
 
 impl DnsServer {
@@ -69,12 +71,18 @@ impl DnsServer {
             arp,
             local_dns,
             event_tx,
+            metrics: Arc::new(MetricsCounters::default()),
         });
         (server, event_rx)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<QueryEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Snapshot of query counters since start. Cheap (a handful of atomic loads).
+    pub fn metrics(&self) -> DnsMetrics {
+        self.metrics.snapshot()
     }
 
     pub fn cache(&self) -> Arc<DnsCache> {
@@ -196,6 +204,7 @@ impl DnsServer {
             None => return None,
         };
 
+        bump(&self.metrics.total_queries);
         let domain = query.name().to_utf8().trim_end_matches('.').to_string();
         let qtype = query.query_type();
         let qtype_str = qtype.to_string();
@@ -204,6 +213,7 @@ impl DnsServer {
 
         // 0. Check Local DNS overrides FIRST (before blocklist & cache)
         if let Some((ip, ttl)) = self.local_dns.lookup(&domain, qtype) {
+            bump(&self.metrics.local);
             let reply = build_local_response(&request, query.name().clone(), ip, ttl);
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
             debug!(
@@ -233,6 +243,7 @@ impl DnsServer {
 
         // 1. Block unless the client has an active bypass
         if would_block && !is_bypassed {
+            bump(&self.metrics.blocked);
             let reply = build_blocked_response(&request, query.name().clone(), qtype);
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
             debug!(
@@ -259,10 +270,13 @@ impl DnsServer {
         if let Some(cached_bytes) = self.cache.get(&cache_key, request.id()).await {
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
             let status = if would_block && is_bypassed {
+                bump(&self.metrics.bypassed);
                 QueryStatus::Bypassed
             } else {
+                bump(&self.metrics.cached);
                 QueryStatus::Cached
             };
+            bump(&self.metrics.cache_hits);
             debug!(
                 "CACHED/{:?} {} ({}) for {} in {:.2}ms",
                 status, domain, qtype_str, client_ip, latency_ms
@@ -282,10 +296,15 @@ impl DnsServer {
             return Some(cached_bytes);
         }
 
+        bump(&self.metrics.cache_misses);
+
         // 3. Forward to Upstream (DoH / DoQ / UDP)
         let upstream = self.upstream.load_full();
+        let upstream_start = Instant::now();
         match upstream.resolve(packet).await {
             Ok((resp_bytes, upstream_name)) => {
+                self.metrics
+                    .record_upstream_latency(upstream_start.elapsed());
                 let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
                 // Extract minimum TTL from answer records for caching
@@ -304,8 +323,10 @@ impl DnsServer {
                 }
 
                 let status = if would_block && is_bypassed {
+                    bump(&self.metrics.bypassed);
                     QueryStatus::Bypassed
                 } else {
+                    bump(&self.metrics.forwarded);
                     QueryStatus::Forwarded
                 };
 
@@ -328,6 +349,7 @@ impl DnsServer {
                 Some(resp_bytes)
             }
             Err(e) => {
+                bump(&self.metrics.errors);
                 let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
                 warn!("Upstream resolution failed for {}: {}", domain, e);
 
