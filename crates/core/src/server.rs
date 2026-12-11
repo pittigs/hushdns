@@ -1,16 +1,20 @@
 use crate::arp::ArpTable;
 use crate::bypass::BypassManager;
-use crate::cache::DnsCache;
+use crate::cache::{CacheHit, CacheLookup, DnsCache};
 use crate::filter::FilterEngine;
 use crate::local_dns::LocalDnsStore;
+use crate::metrics::{bump, DnsMetrics, MetricsCounters};
 use crate::upstream::UpstreamResolver;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::{RData, Record, RecordType};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -49,6 +53,83 @@ pub struct DnsServer {
     arp: Arc<ArpTable>,
     local_dns: Arc<LocalDnsStore>,
     event_tx: broadcast::Sender<QueryEvent>,
+    metrics: Arc<MetricsCounters>,
+    tuning: Tuning,
+    /// Cache keys with a background refresh in flight (prefetch / serve-stale).
+    /// Only locked when a refresh is about to start, never on a plain hit.
+    refreshing: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Default for [`DnsServer::set_prefetch_tuning`]: entries need this many hits...
+pub const DEFAULT_PREFETCH_MIN_HITS: u32 = 2;
+/// ...and must be within this last percentage of their TTL to be prefetched.
+pub const DEFAULT_PREFETCH_WINDOW_PERCENT: u32 = 10;
+
+/// Runtime-adjustable knobs. Atomics so the hot path never takes a lock.
+struct Tuning {
+    prefetch_enabled: AtomicBool,
+    prefetch_min_hits: AtomicU32,
+    prefetch_window_percent: AtomicU32,
+    race_upstreams: AtomicBool,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            prefetch_enabled: AtomicBool::new(true),
+            prefetch_min_hits: AtomicU32::new(DEFAULT_PREFETCH_MIN_HITS),
+            prefetch_window_percent: AtomicU32::new(DEFAULT_PREFETCH_WINDOW_PERCENT),
+            race_upstreams: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Removes a key from the in-flight refresh set when the refresh task ends
+/// (including on panic or cancellation).
+struct RefreshGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.key);
+    }
+}
+
+/// Send `packet` upstream, record latency, and cache NOERROR replies under `key`.
+async fn forward_and_cache(
+    upstream: &UpstreamResolver,
+    cache: &DnsCache,
+    metrics: &MetricsCounters,
+    key: String,
+    packet: &[u8],
+    race: bool,
+) -> Result<(Vec<u8>, String)> {
+    let upstream_start = Instant::now();
+    let (resp_bytes, upstream_name) = if race {
+        upstream.resolve_racing(packet).await?
+    } else {
+        upstream.resolve(packet).await?
+    };
+    metrics.record_upstream_latency(upstream_start.elapsed());
+
+    // Extract minimum TTL from answer records for caching
+    if let Ok(parsed_resp) = Message::from_vec(&resp_bytes) {
+        if parsed_resp.response_code() == ResponseCode::NXDomain {
+            // The name is gone: don't keep serving a stale answer for it.
+            cache.remove(&key).await;
+        } else if parsed_resp.response_code() == ResponseCode::NoError {
+            let min_ttl = parsed_resp
+                .answers()
+                .iter()
+                .map(|r| r.ttl())
+                .min()
+                .unwrap_or(60);
+            cache.insert(key, resp_bytes.clone(), min_ttl).await;
+        }
+    }
+    Ok((resp_bytes, upstream_name))
 }
 
 impl DnsServer {
@@ -69,12 +150,101 @@ impl DnsServer {
             arp,
             local_dns,
             event_tx,
+            metrics: Arc::new(MetricsCounters::default()),
+            tuning: Tuning::default(),
+            refreshing: Arc::new(Mutex::new(HashSet::new())),
         });
         (server, event_rx)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<QueryEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Snapshot of query counters since start. Cheap (a handful of atomic loads).
+    pub fn metrics(&self) -> DnsMetrics {
+        self.metrics.snapshot()
+    }
+
+    /// Enable/disable cache prefetching (default on): a popular entry served
+    /// near the end of its TTL is refreshed from upstream in the background so
+    /// clients keep getting cache hits instead of a miss after expiry.
+    pub fn set_prefetch(&self, enabled: bool) {
+        self.tuning
+            .prefetch_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Prefetch an entry once it has been served at least `min_hits` times
+    /// (counting the current hit) and less than `window_percent`% of its TTL
+    /// remains. Defaults: [`DEFAULT_PREFETCH_MIN_HITS`], [`DEFAULT_PREFETCH_WINDOW_PERCENT`].
+    pub fn set_prefetch_tuning(&self, min_hits: u32, window_percent: u32) {
+        self.tuning
+            .prefetch_min_hits
+            .store(min_hits.max(1), Ordering::Relaxed);
+        self.tuning
+            .prefetch_window_percent
+            .store(window_percent.min(100), Ordering::Relaxed);
+    }
+
+    /// Enable/disable serve-stale (RFC 8767, default on): an expired cache
+    /// entry is answered immediately with TTL 30 s while a background refresh
+    /// runs; if upstream is down, clients keep getting the stale answer until
+    /// the stale window ends.
+    pub fn set_serve_stale(&self, enabled: bool) {
+        self.cache.set_serve_stale(enabled);
+    }
+
+    /// How long past expiry entries may be served stale (default 1 day,
+    /// [`crate::cache::DEFAULT_STALE_WINDOW`]). Applies to entries cached afterwards.
+    pub fn set_serve_stale_window(&self, window: std::time::Duration) {
+        self.cache.set_stale_window(window);
+    }
+
+    /// Race mode (default off): send each cache miss to the first two
+    /// upstreams in parallel and use the first valid answer. Lowers tail
+    /// latency at the cost of doubling upstream queries. See
+    /// [`UpstreamResolver::resolve_racing`].
+    pub fn set_race_upstreams(&self, enabled: bool) {
+        self.tuning.race_upstreams.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn race_upstreams_enabled(&self) -> bool {
+        self.tuning.race_upstreams.load(Ordering::Relaxed)
+    }
+
+    /// Start a background upstream refresh for `key` unless one is already in
+    /// flight. Returns whether a refresh was started.
+    fn spawn_refresh(&self, key: &str, packet: &[u8]) -> bool {
+        if !self.refreshing.lock().insert(key.to_string()) {
+            return false;
+        }
+        let guard = RefreshGuard {
+            set: self.refreshing.clone(),
+            key: key.to_string(),
+        };
+        let upstream = self.upstream.load_full();
+        let cache = self.cache.clone();
+        let metrics = self.metrics.clone();
+        let packet = packet.to_vec();
+        let race = self.race_upstreams_enabled();
+        tokio::spawn(async move {
+            let key = guard.key.clone();
+            if let Err(e) = forward_and_cache(&upstream, &cache, &metrics, key, &packet, race).await
+            {
+                debug!("Background refresh of {} failed: {}", guard.key, e);
+            }
+            drop(guard);
+        });
+        true
+    }
+
+    fn should_prefetch(&self, hit: &CacheHit) -> bool {
+        let t = &self.tuning;
+        t.prefetch_enabled.load(Ordering::Relaxed)
+            && hit.hits >= t.prefetch_min_hits.load(Ordering::Relaxed)
+            && hit.remaining.as_millis() * 100
+                <= hit.ttl.as_millis() * t.prefetch_window_percent.load(Ordering::Relaxed) as u128
     }
 
     pub fn cache(&self) -> Arc<DnsCache> {
@@ -91,12 +261,23 @@ impl DnsServer {
 
     /// Start both UDP and TCP DNS listeners on `bind_addr` (e.g., `0.0.0.0:5335`)
     pub async fn run(self: Arc<Self>, bind_addr: SocketAddr) -> Result<()> {
-        let udp_socket = Arc::new(UdpSocket::bind(bind_addr).await?);
+        let udp_socket = UdpSocket::bind(bind_addr).await?;
         let tcp_listener = TcpListener::bind(bind_addr).await?;
+        self.serve(udp_socket, tcp_listener).await
+    }
 
+    /// Serve DNS on already-bound sockets. Lets callers (and tests) bind port 0
+    /// and learn the chosen port before serving starts.
+    pub async fn serve(
+        self: Arc<Self>,
+        udp_socket: UdpSocket,
+        tcp_listener: TcpListener,
+    ) -> Result<()> {
+        let udp_socket = Arc::new(udp_socket);
         info!(
-            "DNS server listening on UDP & TCP {} (upstreams: {:?})",
-            bind_addr,
+            "DNS server listening on UDP {} & TCP {} (upstreams: {:?})",
+            udp_socket.local_addr()?,
+            tcp_listener.local_addr()?,
             self.current_upstreams()
         );
 
@@ -185,6 +366,7 @@ impl DnsServer {
             None => return None,
         };
 
+        bump(&self.metrics.total_queries);
         let domain = query.name().to_utf8().trim_end_matches('.').to_string();
         let qtype = query.query_type();
         let qtype_str = qtype.to_string();
@@ -193,6 +375,7 @@ impl DnsServer {
 
         // 0. Check Local DNS overrides FIRST (before blocklist & cache)
         if let Some((ip, ttl)) = self.local_dns.lookup(&domain, qtype) {
+            bump(&self.metrics.local);
             let reply = build_local_response(&request, query.name().clone(), ip, ttl);
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
             debug!(
@@ -222,6 +405,7 @@ impl DnsServer {
 
         // 1. Block unless the client has an active bypass
         if would_block && !is_bypassed {
+            bump(&self.metrics.blocked);
             let reply = build_blocked_response(&request, query.name().clone(), qtype);
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
             debug!(
@@ -245,13 +429,32 @@ impl DnsServer {
 
         // 2. Check In-Memory TTL Cache
         let cache_key = format!("{}:{}", domain.to_ascii_lowercase(), qtype_str);
-        if let Some(cached_bytes) = self.cache.get(&cache_key, request.id()).await {
+        let cached = match self.cache.lookup_with_stale(&cache_key, request.id()).await {
+            CacheLookup::Fresh(hit) => {
+                if self.should_prefetch(&hit) && self.spawn_refresh(&cache_key, packet) {
+                    bump(&self.metrics.prefetches);
+                    debug!("PREFETCH {} ({})", domain, qtype_str);
+                }
+                Some((hit.packet, "cache"))
+            }
+            CacheLookup::Stale(stale) => {
+                // RFC 8767: answer now, refresh in the background.
+                bump(&self.metrics.stale_served);
+                self.spawn_refresh(&cache_key, packet);
+                Some((stale, "cache-stale"))
+            }
+            CacheLookup::Miss => None,
+        };
+        if let Some((cached_bytes, cache_source)) = cached {
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
             let status = if would_block && is_bypassed {
+                bump(&self.metrics.bypassed);
                 QueryStatus::Bypassed
             } else {
+                bump(&self.metrics.cached);
                 QueryStatus::Cached
             };
+            bump(&self.metrics.cache_hits);
             debug!(
                 "CACHED/{:?} {} ({}) for {} in {:.2}ms",
                 status, domain, qtype_str, client_ip, latency_ms
@@ -264,37 +467,36 @@ impl DnsServer {
                 domain,
                 query_type: qtype_str,
                 status,
-                upstream: Some("cache".to_string()),
+                upstream: Some(cache_source.to_string()),
                 latency_ms,
             });
 
             return Some(cached_bytes);
         }
 
+        bump(&self.metrics.cache_misses);
+
         // 3. Forward to Upstream (DoH / DoQ / UDP)
         let upstream = self.upstream.load_full();
-        match upstream.resolve(packet).await {
+        let race = self.race_upstreams_enabled();
+        match forward_and_cache(
+            &upstream,
+            &self.cache,
+            &self.metrics,
+            cache_key,
+            packet,
+            race,
+        )
+        .await
+        {
             Ok((resp_bytes, upstream_name)) => {
                 let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-                // Extract minimum TTL from answer records for caching
-                if let Ok(parsed_resp) = Message::from_vec(&resp_bytes) {
-                    if parsed_resp.response_code() == ResponseCode::NoError {
-                        let min_ttl = parsed_resp
-                            .answers()
-                            .iter()
-                            .map(|r| r.ttl())
-                            .min()
-                            .unwrap_or(60);
-                        self.cache
-                            .insert(cache_key, resp_bytes.clone(), min_ttl)
-                            .await;
-                    }
-                }
-
                 let status = if would_block && is_bypassed {
+                    bump(&self.metrics.bypassed);
                     QueryStatus::Bypassed
                 } else {
+                    bump(&self.metrics.forwarded);
                     QueryStatus::Forwarded
                 };
 
@@ -317,6 +519,7 @@ impl DnsServer {
                 Some(resp_bytes)
             }
             Err(e) => {
+                bump(&self.metrics.errors);
                 let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
                 warn!("Upstream resolution failed for {}: {}", domain, e);
 
@@ -428,6 +631,10 @@ fn build_local_response(
 
     response
 }
+
+#[cfg(test)]
+#[path = "server_udp_tests.rs"]
+mod udp_tests;
 
 #[cfg(test)]
 mod tests {

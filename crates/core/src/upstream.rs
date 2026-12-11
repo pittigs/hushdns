@@ -103,7 +103,11 @@ pub struct UpstreamResolver {
     http_client: reqwest::Client,
     quic_endpoint: Option<Endpoint>,
     doq_sessions: Vec<Arc<DoqSession>>,
+    udp_timeout: Duration,
 }
+
+/// How long to wait for a plain-UDP upstream before failing over.
+pub const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl UpstreamResolver {
     pub fn new(upstream_urls: &[String]) -> Result<Self> {
@@ -124,13 +128,7 @@ impl UpstreamResolver {
             SocketAddr::new(IpAddr::V4(DNS_SB_IPV4_2), 443),
         ];
 
-        let http_client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(Duration::from_secs(5))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .resolve_to_addrs("doh.dns.sb", &dns_sb_addrs)
-            .build()
-            .context("Failed to build DoH HTTP client")?;
+        let http_client = build_doh_client(&dns_sb_addrs)?;
 
         // Prepare QUIC client endpoint only if any DoQ upstream is configured
         let has_doq = upstreams
@@ -160,7 +158,15 @@ impl UpstreamResolver {
             http_client,
             quic_endpoint,
             doq_sessions,
+            udp_timeout: DEFAULT_UDP_TIMEOUT,
         })
+    }
+
+    /// Override how long a plain-UDP upstream may take before it counts as
+    /// failed and the next upstream is tried (default [`DEFAULT_UDP_TIMEOUT`]).
+    pub fn with_udp_timeout(mut self, timeout: Duration) -> Self {
+        self.udp_timeout = timeout;
+        self
     }
 
     pub fn configured_upstreams(&self) -> Vec<String> {
@@ -168,19 +174,16 @@ impl UpstreamResolver {
     }
 
     /// Forward a raw DNS query packet to configured upstreams in order until one succeeds.
+    ///
+    /// "Succeeds" means a DNS reply arrived: any response code (NXDOMAIN,
+    /// SERVFAIL, ...) is passed through as-is and stops the failover. Only
+    /// transport failures (timeout, connection/HTTP error) move on to the next
+    /// upstream.
     pub async fn resolve(&self, query_packet: &[u8]) -> Result<(Vec<u8>, String)> {
         let mut last_err = anyhow!("No upstreams configured");
 
         for upstream in &self.upstreams {
-            let res = match upstream {
-                UpstreamProtocol::DoH { url } => self.query_doh(url, query_packet).await,
-                UpstreamProtocol::DoQ { host, port } => {
-                    self.query_doq(host, *port, query_packet).await
-                }
-                UpstreamProtocol::Udp { addr } => self.query_udp(*addr, query_packet).await,
-            };
-
-            match res {
+            match self.query_one(upstream, query_packet).await {
                 Ok(response) => return Ok((response, upstream.display_name())),
                 Err(err) => {
                     warn!("Upstream {} failed: {}", upstream.display_name(), err);
@@ -190,6 +193,68 @@ impl UpstreamResolver {
         }
 
         Err(last_err)
+    }
+
+    /// Race mode: send the query to the first two upstreams in parallel and
+    /// return the first *valid* reply (NOERROR or NXDOMAIN). A SERVFAIL/REFUSED
+    /// or transport error from one racer just waits for the other. If neither
+    /// yields a valid reply, the remaining upstreams are tried in order; as a
+    /// last resort an invalid reply (e.g. SERVFAIL) is returned, else the error.
+    /// With fewer than two upstreams this is the same as [`resolve`](Self::resolve).
+    ///
+    /// Trades upstream load (2x queries per cache miss) for tail latency.
+    pub async fn resolve_racing(&self, query_packet: &[u8]) -> Result<(Vec<u8>, String)> {
+        let [first, second, rest @ ..] = self.upstreams.as_slice() else {
+            return self.resolve(query_packet).await;
+        };
+
+        let mut fallback: Option<(Vec<u8>, String)> = None;
+        let mut last_err = anyhow!("No upstreams configured");
+        let mut consider = |res: Result<Vec<u8>>, upstream: &UpstreamProtocol| match res {
+            Ok(resp) if is_valid_reply(&resp) => Some((resp, upstream.display_name())),
+            Ok(resp) => {
+                fallback.get_or_insert((resp, upstream.display_name()));
+                None
+            }
+            Err(err) => {
+                warn!("Upstream {} failed: {}", upstream.display_name(), err);
+                last_err = err;
+                None
+            }
+        };
+
+        let fut_a = self.query_one(first, query_packet);
+        let fut_b = self.query_one(second, query_packet);
+        tokio::pin!(fut_a, fut_b);
+        let (mut a_done, mut b_done) = (false, false);
+        while !(a_done && b_done) {
+            // Dropping the losing future cancels it (its UDP socket / HTTP
+            // request is released); a late reply is simply discarded.
+            let winner = tokio::select! {
+                res = &mut fut_a, if !a_done => { a_done = true; consider(res, first) }
+                res = &mut fut_b, if !b_done => { b_done = true; consider(res, second) }
+            };
+            if let Some(answer) = winner {
+                return Ok(answer);
+            }
+        }
+
+        for upstream in rest {
+            let res = self.query_one(upstream, query_packet).await;
+            if let Some(answer) = consider(res, upstream) {
+                return Ok(answer);
+            }
+        }
+
+        fallback.ok_or(last_err)
+    }
+
+    async fn query_one(&self, upstream: &UpstreamProtocol, query_packet: &[u8]) -> Result<Vec<u8>> {
+        match upstream {
+            UpstreamProtocol::DoH { url } => self.query_doh(url, query_packet).await,
+            UpstreamProtocol::DoQ { host, port } => self.query_doq(host, *port, query_packet).await,
+            UpstreamProtocol::Udp { addr } => self.query_udp(*addr, query_packet).await,
+        }
     }
 
     async fn query_doh(&self, url: &str, query_packet: &[u8]) -> Result<Vec<u8>> {
@@ -309,16 +374,77 @@ impl UpstreamResolver {
             "0.0.0.0:0"
         };
         let socket = UdpSocket::bind(bind_addr).await?;
-        socket.send_to(query_packet, addr).await?;
+        // connect() makes the kernel drop datagrams from any other source address.
+        socket.connect(addr).await?;
+        socket.send(query_packet).await?;
+
+        if query_packet.len() < 2 {
+            return Err(anyhow!("DNS query packet too short"));
+        }
+        let query_id = [query_packet[0], query_packet[1]];
 
         let mut buf = vec![0u8; 4096];
-        let (len, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
-            .await
-            .context("UDP upstream timeout")??;
-
-        buf.truncate(len);
-        Ok(buf)
+        let deadline = tokio::time::Instant::now() + self.udp_timeout;
+        loop {
+            let len = tokio::time::timeout_at(deadline, socket.recv(&mut buf))
+                .await
+                .context("UDP upstream timeout")??;
+            // Ignore replies whose transaction ID does not match (late answers
+            // to an earlier query or off-path spoofing attempts).
+            if len >= 2 && buf[..2] == query_id {
+                buf.truncate(len);
+                return Ok(buf);
+            }
+            debug!("Ignoring UDP reply with mismatched ID from {}", addr);
+        }
     }
+}
+
+/// HTTP client for DoH, tuned so that one warm connection per upstream is
+/// reused across queries instead of paying TCP + TLS (+ ALPN/h2 setup), i.e.
+/// 2-3 extra RTTs, again after quiet periods.
+/// A reply worth returning in race mode: a parseable response that is an
+/// authoritative outcome (NOERROR/NXDOMAIN), not a server-side failure.
+fn is_valid_reply(resp: &[u8]) -> bool {
+    Message::from_vec(resp).is_ok_and(|m| {
+        m.message_type() == MessageType::Response
+            && matches!(
+                m.response_code(),
+                ResponseCode::NoError | ResponseCode::NXDomain
+            )
+    })
+}
+
+fn build_doh_client(dns_sb_addrs: &[SocketAddr]) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        // Whole-request budget (connect + TLS + exchange) before failover.
+        .timeout(Duration::from_secs(5))
+        // A dead/unreachable upstream should fail fast so failover kicks in;
+        // a healthy TCP+TLS handshake is well under this.
+        .connect_timeout(Duration::from_secs(3))
+        // Keep idle pooled connections much longer than reqwest's 90 s default.
+        // Home networks often go minutes without a cache miss; dropping the
+        // connection then would make the next miss pay a full handshake. The
+        // server may still close it earlier, in which case we just reconnect.
+        .pool_idle_timeout(Duration::from_secs(300))
+        // DoH servers speak HTTP/2: all queries multiplex over one connection,
+        // so a single idle connection per host is all we need to keep.
+        .pool_max_idle_per_host(2)
+        // HTTP/2 PING every 30 s, also while no request is in flight. This keeps
+        // NAT/conntrack entries and middleboxes from silently dropping the idle
+        // connection (common NAT UDP/TCP idle timeouts are 30-300 s) and detects
+        // a dead connection proactively, instead of on the next client query.
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
+        // TCP-level keepalive as a backstop for HTTP/1.1 fallbacks.
+        .tcp_keepalive(Duration::from_secs(60))
+        // DNS messages are tiny; don't let Nagle delay them.
+        .tcp_nodelay(true)
+        .resolve_to_addrs("doh.dns.sb", dns_sb_addrs)
+        .build()
+        .context("Failed to build DoH HTTP client")
 }
 
 fn build_doq_endpoint() -> Result<Endpoint> {
@@ -456,5 +582,336 @@ mod tests {
         let (latency_ms, answers) = test_upstream(&upstream_str).await.unwrap();
         assert!(latency_ms >= 0.0);
         assert_eq!(answers, vec!["93.184.216.34".to_string()]);
+    }
+
+    use crate::test_support::{query_packet, Behavior, FakeUpstream};
+
+    fn resolver_for(ups: &[&FakeUpstream]) -> UpstreamResolver {
+        let urls: Vec<String> = ups.iter().map(|u| u.url()).collect();
+        UpstreamResolver::new(&urls)
+            .unwrap()
+            .with_udp_timeout(Duration::from_millis(200))
+    }
+
+    fn rcode(bytes: &[u8]) -> ResponseCode {
+        Message::from_vec(bytes).unwrap().response_code()
+    }
+
+    #[tokio::test]
+    async fn failover_silent_first_upstream_falls_back_to_second() {
+        let dead = FakeUpstream::start(Behavior::Silent).await;
+        let live = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 60)).await;
+        let r = resolver_for(&[&dead, &live]);
+
+        let (resp, name) = r
+            .resolve(&query_packet("a.example.", RecordType::A, 42))
+            .await
+            .unwrap();
+        assert_eq!(name, live.url());
+        assert_eq!(rcode(&resp), ResponseCode::NoError);
+        assert_eq!((dead.queries(), live.queries()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn failover_tries_upstreams_in_configured_order() {
+        let a = FakeUpstream::start(Behavior::Silent).await;
+        let b = FakeUpstream::start(Behavior::Silent).await;
+        let c = FakeUpstream::start(Behavior::answer([3, 3, 3, 3], 60)).await;
+        let d = FakeUpstream::start(Behavior::answer([4, 4, 4, 4], 60)).await;
+        let r = resolver_for(&[&a, &b, &c, &d]);
+
+        let (_, name) = r
+            .resolve(&query_packet("a.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, c.url());
+        assert_eq!(
+            (a.queries(), b.queries(), c.queries(), d.queries()),
+            (1, 1, 1, 0),
+            "stops at the first upstream that answers"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_healthy_upstream_is_used_and_later_ones_untouched() {
+        let a = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 60)).await;
+        let b = FakeUpstream::start(Behavior::answer([2, 2, 2, 2], 60)).await;
+        let r = resolver_for(&[&a, &b]);
+        let (_, name) = r
+            .resolve(&query_packet("a.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, a.url());
+        assert_eq!(b.queries(), 0);
+    }
+
+    #[tokio::test]
+    async fn nxdomain_is_passed_through_not_failed_over() {
+        let nx = FakeUpstream::start(Behavior::Rcode(ResponseCode::NXDomain)).await;
+        let other = FakeUpstream::start(Behavior::answer([2, 2, 2, 2], 60)).await;
+        let r = resolver_for(&[&nx, &other]);
+
+        let (resp, name) = r
+            .resolve(&query_packet("nope.example.", RecordType::A, 7))
+            .await
+            .unwrap();
+        assert_eq!(name, nx.url());
+        assert_eq!(rcode(&resp), ResponseCode::NXDomain);
+        assert_eq!(other.queries(), 0);
+    }
+
+    #[tokio::test]
+    async fn servfail_is_currently_passed_through_too() {
+        // Documented behaviour: any DNS reply ends failover; only transport
+        // errors move on to the next upstream.
+        let sf = FakeUpstream::start(Behavior::Rcode(ResponseCode::ServFail)).await;
+        let other = FakeUpstream::start(Behavior::answer([2, 2, 2, 2], 60)).await;
+        let r = resolver_for(&[&sf, &other]);
+        let (resp, _) = r
+            .resolve(&query_packet("x.example.", RecordType::A, 7))
+            .await
+            .unwrap();
+        assert_eq!(rcode(&resp), ResponseCode::ServFail);
+        assert_eq!(other.queries(), 0);
+    }
+
+    #[tokio::test]
+    async fn all_upstreams_failing_returns_error() {
+        let a = FakeUpstream::start(Behavior::Silent).await;
+        let b = FakeUpstream::start(Behavior::Silent).await;
+        let r = resolver_for(&[&a, &b]);
+        let err = r
+            .resolve(&query_packet("x.example.", RecordType::A, 7))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timeout"), "{err}");
+        assert_eq!((a.queries(), b.queries()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn udp_reply_with_wrong_id_is_ignored() {
+        let up = FakeUpstream::start(Behavior::WrongIdThenAnswer {
+            ip: Ipv4Addr::new(9, 9, 9, 9),
+        })
+        .await;
+        let r = resolver_for(&[&up]);
+        let (resp, _) = r
+            .resolve(&query_packet("x.example.", RecordType::A, 0x4242))
+            .await
+            .unwrap();
+        let msg = Message::from_vec(&resp).unwrap();
+        assert_eq!(msg.id(), 0x4242);
+        assert_eq!(msg.answers()[0].data().unwrap().to_string(), "9.9.9.9");
+    }
+
+    /// Minimal HTTP/1.1 DoH responder that counts accepted TCP connections.
+    async fn spawn_counting_doh_server() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let counter = conns.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        // Read one request: headers, then Content-Length body.
+                        let header_end = loop {
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break p + 4;
+                            }
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        };
+                        let headers =
+                            String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+                        let body_len: usize = headers
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map(|v| v.trim().parse().unwrap())
+                            .unwrap_or(0);
+                        while buf.len() < header_end + body_len {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let req =
+                            Message::from_vec(&buf[header_end..header_end + body_len]).unwrap();
+                        buf.drain(..header_end + body_len);
+                        let mut resp = Message::new();
+                        resp.set_id(req.id())
+                            .set_message_type(MessageType::Response)
+                            .set_response_code(ResponseCode::NoError);
+                        let body = resp.to_vec().unwrap();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(head.as_bytes()).await.is_err()
+                            || stream.write_all(&body).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, conns)
+    }
+
+    #[tokio::test]
+    async fn doh_connection_is_reused_after_idle_gap() {
+        use std::sync::atomic::Ordering;
+        let (addr, conns) = spawn_counting_doh_server().await;
+        let r = UpstreamResolver::new(&["udp://127.0.0.1:9".to_string()]).unwrap();
+        let url = format!("http://{addr}/dns-query");
+
+        let pkt = query_packet("warm.example.", RecordType::A, 1);
+        r.query_doh(&url, &pkt).await.unwrap();
+        // Idle for a while (longer than typical short keep-alive defaults of
+        // some clients) - the pooled connection must still be used.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let pkt = query_packet("warm.example.", RecordType::A, 2);
+        let resp = r.query_doh(&url, &pkt).await.unwrap();
+        assert_eq!(Message::from_vec(&resp).unwrap().id(), 2);
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "TCP connection must be reused"
+        );
+    }
+
+    #[tokio::test]
+    async fn race_fast_second_upstream_beats_slow_first() {
+        let slow = FakeUpstream::start(Behavior::answer_after(
+            [1, 1, 1, 1],
+            60,
+            Duration::from_millis(400),
+        ))
+        .await;
+        let fast = FakeUpstream::start(Behavior::answer([2, 2, 2, 2], 60)).await;
+        let r = resolver_for(&[&slow, &fast]).with_udp_timeout(Duration::from_secs(2));
+
+        let t0 = Instant::now();
+        let (_, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, fast.url());
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!((slow.queries(), fast.queries()), (1, 1), "both raced");
+
+        // Sequential mode for comparison waits for the slow first upstream.
+        let (_, name) = r
+            .resolve(&query_packet("race.example.", RecordType::A, 2))
+            .await
+            .unwrap();
+        assert_eq!(name, slow.url());
+    }
+
+    #[tokio::test]
+    async fn race_fast_first_upstream_wins() {
+        let fast = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 60)).await;
+        let slow = FakeUpstream::start(Behavior::answer_after(
+            [2, 2, 2, 2],
+            60,
+            Duration::from_millis(300),
+        ))
+        .await;
+        let r = resolver_for(&[&fast, &slow]);
+        let (_, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, fast.url());
+    }
+
+    #[tokio::test]
+    async fn race_ignores_fast_servfail_and_waits_for_valid_answer() {
+        let broken = FakeUpstream::start(Behavior::Rcode(ResponseCode::ServFail)).await;
+        let slow = FakeUpstream::start(Behavior::answer_after(
+            [2, 2, 2, 2],
+            60,
+            Duration::from_millis(100),
+        ))
+        .await;
+        let r = resolver_for(&[&broken, &slow]);
+        let (resp, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, slow.url());
+        assert_eq!(rcode(&resp), ResponseCode::NoError);
+    }
+
+    #[tokio::test]
+    async fn race_nxdomain_counts_as_valid() {
+        let nx = FakeUpstream::start(Behavior::Rcode(ResponseCode::NXDomain)).await;
+        let slow = FakeUpstream::start(Behavior::answer_after(
+            [2, 2, 2, 2],
+            60,
+            Duration::from_millis(150),
+        ))
+        .await;
+        let r = resolver_for(&[&nx, &slow]);
+        let (resp, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, nx.url());
+        assert_eq!(rcode(&resp), ResponseCode::NXDomain);
+    }
+
+    #[tokio::test]
+    async fn race_falls_back_to_remaining_upstreams_then_to_invalid_reply() {
+        let dead = FakeUpstream::start(Behavior::Silent).await;
+        let sf = FakeUpstream::start(Behavior::Rcode(ResponseCode::ServFail)).await;
+        let third = FakeUpstream::start(Behavior::answer([3, 3, 3, 3], 60)).await;
+        let r = resolver_for(&[&dead, &sf, &third]);
+        let (_, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, third.url());
+
+        // Only SERVFAIL available: it is returned rather than an error.
+        let r = resolver_for(&[&dead, &sf]);
+        let (resp, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 2))
+            .await
+            .unwrap();
+        assert_eq!(name, sf.url());
+        assert_eq!(rcode(&resp), ResponseCode::ServFail);
+
+        // Nothing answers at all: error.
+        let dead2 = FakeUpstream::start(Behavior::Silent).await;
+        let r = resolver_for(&[&dead, &dead2]);
+        assert!(r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 3))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn race_with_single_upstream_behaves_like_resolve() {
+        let only = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 60)).await;
+        let r = resolver_for(&[&only]);
+        let (_, name) = r
+            .resolve_racing(&query_packet("race.example.", RecordType::A, 1))
+            .await
+            .unwrap();
+        assert_eq!(name, only.url());
     }
 }

@@ -36,29 +36,20 @@ impl FilterEngine {
         }
         let domain = domain.trim_end_matches('.').to_ascii_lowercase();
 
-        // 1. Whitelist always takes precedence
-        let allowed = self.allowed_domains.read();
-        if allowed.contains(&domain) {
-            return false;
-        }
-        drop(allowed);
-
-        // 2. Exact match check
-        let blocked = self.blocked_domains.read();
-        if blocked.contains(&domain) {
-            return true;
-        }
-
-        // 3. Subdomain / suffix check (e.g., ads.doubleclick.net -> doubleclick.net)
-        let mut slice = domain.as_str();
-        while let Some(pos) = slice.find('.') {
-            slice = &slice[pos + 1..];
-            if !slice.is_empty() && blocked.contains(slice) {
-                return true;
+        // 1. Allowlist always takes precedence. Like the blocklist, an allowed
+        //    domain also covers all of its subdomains (allow `example.com` =>
+        //    `www.example.com` is allowed too), matched on label boundaries.
+        {
+            let allowed = self.allowed_domains.read();
+            if !allowed.is_empty() && suffixes(&domain).any(|s| allowed.contains(s)) {
+                return false;
             }
         }
 
-        false
+        // 2. Exact or parent-domain match (ads.doubleclick.net -> doubleclick.net)
+        let blocked = self.blocked_domains.read();
+        let is_blocked = suffixes(&domain).any(|s| blocked.contains(s));
+        is_blocked
     }
 
     pub fn add_blocked(&self, domain: &str) {
@@ -188,6 +179,17 @@ impl FilterEngine {
     }
 }
 
+/// Yields `domain` itself followed by each parent domain on label boundaries:
+/// `a.b.c` -> `a.b.c`, `b.c`, `c`. O(labels), no allocation.
+fn suffixes(domain: &str) -> impl Iterator<Item = &str> {
+    let mut next = Some(domain);
+    std::iter::from_fn(move || {
+        let current = next.filter(|s| !s.is_empty())?;
+        next = current.find('.').map(|pos| &current[pos + 1..]);
+        Some(current)
+    })
+}
+
 fn is_valid_domain(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
@@ -245,13 +247,55 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_is_exact_match_only_documented_behaviour() {
-        // Current behaviour: allowing a parent does NOT unblock its subdomains
-        // when the parent is blocked. Locked in here so any change is deliberate.
+    fn allowlisting_a_domain_also_allows_its_subdomains() {
         let e = engine_with_blocked(&["example.com"]);
         e.add_allowed("example.com");
         assert!(!e.is_blocked("example.com"));
+        assert!(!e.is_blocked("www.example.com"));
+        assert!(!e.is_blocked("a.b.example.com"));
+        e.remove_allowed("example.com");
         assert!(e.is_blocked("www.example.com"));
+    }
+
+    #[test]
+    fn allowlisted_subdomain_does_not_unblock_siblings_or_parent() {
+        let e = engine_with_blocked(&["ads.com"]);
+        e.add_allowed("good.ads.com");
+        assert!(!e.is_blocked("good.ads.com"));
+        assert!(!e.is_blocked("x.good.ads.com"));
+        assert!(e.is_blocked("bad.ads.com"));
+        assert!(e.is_blocked("ads.com"));
+    }
+
+    #[test]
+    fn allowlist_matches_on_label_boundaries_only() {
+        let e = engine_with_blocked(&["example.com", "notexample.com"]);
+        e.add_allowed("example.com");
+        assert!(e.is_blocked("notexample.com"));
+        assert!(e.is_blocked("www.notexample.com"));
+    }
+
+    #[test]
+    fn allowlisted_parent_overrides_blocked_child() {
+        let e = engine_with_blocked(&["ads.example.com"]);
+        e.add_allowed("example.com");
+        assert!(!e.is_blocked("ads.example.com"));
+    }
+
+    #[test]
+    fn allowlist_query_is_normalised() {
+        let e = engine_with_blocked(&["example.com"]);
+        e.add_allowed("Example.COM.");
+        assert!(!e.is_blocked("WWW.example.com."));
+    }
+
+    #[test]
+    fn suffixes_walks_labels() {
+        assert_eq!(
+            suffixes("a.b.c").collect::<Vec<_>>(),
+            vec!["a.b.c", "b.c", "c"]
+        );
+        assert_eq!(suffixes("").count(), 0);
     }
 
     #[test]
