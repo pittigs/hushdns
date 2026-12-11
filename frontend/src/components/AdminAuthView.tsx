@@ -115,10 +115,14 @@ export default function AdminAuthView({
             </div>
           )}
           <div>
-            <label className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-slate-400">
+            <label
+              htmlFor="admin-password"
+              className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-slate-400"
+            >
               Admin-Passwort
             </label>
             <input
+              id="admin-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -131,10 +135,14 @@ export default function AdminAuthView({
 
           {!configured && (
             <div>
-              <label className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-slate-400">
+              <label
+                htmlFor="admin-password-confirm"
+                className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-slate-400"
+              >
                 Passwort bestätigen
               </label>
               <input
+                id="admin-password-confirm"
                 type="password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
