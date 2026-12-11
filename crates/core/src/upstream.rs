@@ -103,7 +103,11 @@ pub struct UpstreamResolver {
     http_client: reqwest::Client,
     quic_endpoint: Option<Endpoint>,
     doq_sessions: Vec<Arc<DoqSession>>,
+    udp_timeout: Duration,
 }
+
+/// How long to wait for a plain-UDP upstream before failing over.
+pub const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl UpstreamResolver {
     pub fn new(upstream_urls: &[String]) -> Result<Self> {
@@ -160,7 +164,15 @@ impl UpstreamResolver {
             http_client,
             quic_endpoint,
             doq_sessions,
+            udp_timeout: DEFAULT_UDP_TIMEOUT,
         })
+    }
+
+    /// Override how long a plain-UDP upstream may take before it counts as
+    /// failed and the next upstream is tried (default [`DEFAULT_UDP_TIMEOUT`]).
+    pub fn with_udp_timeout(mut self, timeout: Duration) -> Self {
+        self.udp_timeout = timeout;
+        self
     }
 
     pub fn configured_upstreams(&self) -> Vec<String> {
@@ -312,7 +324,7 @@ impl UpstreamResolver {
         socket.send_to(query_packet, addr).await?;
 
         let mut buf = vec![0u8; 4096];
-        let (len, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        let (len, _) = tokio::time::timeout(self.udp_timeout, socket.recv_from(&mut buf))
             .await
             .context("UDP upstream timeout")??;
 

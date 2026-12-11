@@ -91,12 +91,23 @@ impl DnsServer {
 
     /// Start both UDP and TCP DNS listeners on `bind_addr` (e.g., `0.0.0.0:5335`)
     pub async fn run(self: Arc<Self>, bind_addr: SocketAddr) -> Result<()> {
-        let udp_socket = Arc::new(UdpSocket::bind(bind_addr).await?);
+        let udp_socket = UdpSocket::bind(bind_addr).await?;
         let tcp_listener = TcpListener::bind(bind_addr).await?;
+        self.serve(udp_socket, tcp_listener).await
+    }
 
+    /// Serve DNS on already-bound sockets. Lets callers (and tests) bind port 0
+    /// and learn the chosen port before serving starts.
+    pub async fn serve(
+        self: Arc<Self>,
+        udp_socket: UdpSocket,
+        tcp_listener: TcpListener,
+    ) -> Result<()> {
+        let udp_socket = Arc::new(udp_socket);
         info!(
-            "DNS server listening on UDP & TCP {} (upstreams: {:?})",
-            bind_addr,
+            "DNS server listening on UDP {} & TCP {} (upstreams: {:?})",
+            udp_socket.local_addr()?,
+            tcp_listener.local_addr()?,
             self.current_upstreams()
         );
 
@@ -428,6 +439,10 @@ fn build_local_response(
 
     response
 }
+
+#[cfg(test)]
+#[path = "server_udp_tests.rs"]
+mod udp_tests;
 
 #[cfg(test)]
 mod tests {

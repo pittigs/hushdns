@@ -8,3 +8,6 @@ pub mod filter;
 pub mod local_dns;
 pub mod server;
 pub mod upstream;
+
+#[cfg(test)]
+pub(crate) mod test_support;
