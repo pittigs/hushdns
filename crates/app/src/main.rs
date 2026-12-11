@@ -260,12 +260,12 @@ fn spawn_maintenance_task(db: Database, filter: Arc<FilterEngine>, skip_initial_
                 }
                 _ = prune_interval.tick() => {
                     info!("Running scheduled 24h database maintenance");
-                    match db.prune_old_queries(30) {
+                    match db.call(|db| db.prune_old_queries(30)).await {
                         Ok(deleted) => info!("Pruned {} query logs older than 30 days", deleted),
-                        Err(e) => warn!("Failed to prune old query logs: {}", e),
+                        Err(e) => warn!("Failed to prune old query logs: {:#}", e),
                     }
-                    if let Err(e) = db.prune_expired_sessions() {
-                        warn!("Failed to prune expired sessions: {}", e);
+                    if let Err(e) = db.call(|db| db.prune_expired_sessions()).await {
+                        warn!("Failed to prune expired sessions: {:#}", e);
                     }
                 }
             }

@@ -257,14 +257,18 @@ pub fn build_router(state: AppState) -> Router {
 pub async fn reload_all_filters(db: &Database, filter: &FilterEngine) -> anyhow::Result<usize> {
     filter.clear_all();
 
-    let lists = db.list_blocklists()?;
+    let lists = db.call(|db| db.list_blocklists()).await?;
     let mut total_loaded = 0usize;
 
     for list in lists.into_iter().filter(|l| l.enabled) {
         match filter.load_from_url(&list.url).await {
             Ok(count) => {
                 total_loaded += count;
-                if let Err(e) = db.update_blocklist_count(list.id, count) {
+                let id = list.id;
+                if let Err(e) = db
+                    .call(move |db| db.update_blocklist_count(id, count))
+                    .await
+                {
                     warn!(
                         "Failed to store rule count for blocklist '{}': {e:#}",
                         list.name
@@ -278,7 +282,7 @@ pub async fn reload_all_filters(db: &Database, filter: &FilterEngine) -> anyhow:
     }
 
     // Apply user custom rules on top
-    for rule in db.list_rules()? {
+    for rule in db.call(|db| db.list_rules()).await? {
         if rule.rule_type == "allow" {
             filter.add_allowed(&rule.domain);
         } else {
@@ -308,14 +312,21 @@ pub fn sync_local_dns(db: &Database, local_dns: &LocalDnsStore) -> anyhow::Resul
     Ok(())
 }
 
-fn ensure_admin(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
+async fn ensure_admin(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
     let token = extract_session_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let valid = state.db.validate_session(&token)?;
+    let valid = state.db.call(move |db| db.validate_session(&token)).await?;
     if valid {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED.into())
     }
+}
+
+/// Trim an optional user string; `None` if absent or blank.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
@@ -338,18 +349,56 @@ fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
 
 // --- Auth Handlers ---
 
+/// Session lifetime for admin logins.
+const SESSION_TTL_HOURS: i64 = 168;
+
+/// Verify a password against its PBKDF2 hash on the blocking pool (the
+/// derivation is deliberately slow and would stall a runtime thread).
+async fn check_password(password: String, stored: String) -> Result<bool, AppError> {
+    Ok(tokio::task::spawn_blocking(move || verify_password(&password, &stored)).await?)
+}
+
+/// Create a fresh admin session and answer `{ok, message}` with its cookie.
+async fn new_session_response(state: &AppState, message: &str) -> Result<Response, AppError> {
+    let token = generate_session_token()?;
+    let new_token = token.clone();
+    state
+        .db
+        .call(move |db| db.create_session(&new_token, SESSION_TTL_HOURS))
+        .await?;
+
+    let cookie = build_session_cookie(&token, SESSION_TTL_HOURS * 3600);
+    let mut resp = Json(ActionResult {
+        ok: true,
+        message: message.to_string(),
+    })
+    .into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
 async fn auth_status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<AuthStatusResponse>, AppError> {
-    let configured = state.db.get_setting("admin_password_hash")?.is_some();
+    let configured = state
+        .db
+        .call(|db| db.get_setting("admin_password_hash"))
+        .await?
+        .is_some();
 
     let authenticated = if configured {
         if let Some(token) = extract_session_token(&headers) {
-            state.db.validate_session(&token).unwrap_or_else(|e| {
-                warn!("Session lookup failed in auth status: {e:#}");
-                false
-            })
+            state
+                .db
+                .call(move |db| db.validate_session(&token))
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("Session lookup failed in auth status: {e:#}");
+                    false
+                })
         } else {
             false
         }
@@ -375,7 +424,10 @@ async fn auth_setup(
         return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
-    let existing = state.db.get_setting("admin_password_hash")?;
+    let existing = state
+        .db
+        .call(|db| db.get_setting("admin_password_hash"))
+        .await?;
     if existing.is_some() {
         return Err(StatusCode::CONFLICT.into());
     }
@@ -390,24 +442,16 @@ async fn auth_setup(
         return Err(StatusCode::BAD_REQUEST.into());
     }
 
-    let hash = hash_password(&payload.password)?;
-    state.db.set_setting("admin_password_hash", &hash)?;
+    let password = payload.password;
+    let hash = tokio::task::spawn_blocking(move || hash_password(&password)).await??;
+    state
+        .db
+        .call(move |db| db.set_setting("admin_password_hash", &hash))
+        .await?;
     state.setup_token.consume();
     state.login_throttle.reset(&throttle_key);
 
-    let token = generate_session_token()?;
-    state.db.create_session(&token, 168)?;
-
-    let cookie = build_session_cookie(&token, 168 * 3600);
-    let mut resp = Json(ActionResult {
-        ok: true,
-        message: "Admin-Passwort eingerichtet".to_string(),
-    })
-    .into_response();
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, val);
-    }
-    Ok(resp)
+    new_session_response(&state, "Admin-Passwort eingerichtet").await
 }
 
 async fn auth_login(
@@ -424,36 +468,25 @@ async fn auth_login(
 
     let stored = state
         .db
-        .get_setting("admin_password_hash")?
+        .call(|db| db.get_setting("admin_password_hash"))
+        .await?
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
-    if !verify_password(&payload.password, &stored) {
+    if !check_password(payload.password, stored).await? {
         state.login_throttle.record_failure(&throttle_key, now);
         return Err(StatusCode::UNAUTHORIZED.into());
     }
     state.login_throttle.reset(&throttle_key);
 
-    if let Err(e) = state.db.prune_expired_sessions() {
+    if let Err(e) = state.db.call(|db| db.prune_expired_sessions()).await {
         warn!("Failed to prune expired sessions: {e:#}");
     }
-    let token = generate_session_token()?;
-    state.db.create_session(&token, 168)?;
-
-    let cookie = build_session_cookie(&token, 168 * 3600);
-    let mut resp = Json(ActionResult {
-        ok: true,
-        message: "Erfolgreich angemeldet".to_string(),
-    })
-    .into_response();
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, val);
-    }
-    Ok(resp)
+    new_session_response(&state, "Erfolgreich angemeldet").await
 }
 
 async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(token) = extract_session_token(&headers) {
-        if let Err(e) = state.db.delete_session(&token) {
+        if let Err(e) = state.db.call(move |db| db.delete_session(&token)).await {
             warn!("Failed to delete session on logout: {e:#}");
         }
     }
@@ -496,9 +529,11 @@ async fn public_me(
         .bypass
         .active_bypass_for(&client_ip, client_mac.as_deref());
 
+    let (ip, mac) = (client_ip.clone(), client_mac.clone());
     let recent_requests = state
         .db
-        .list_bypass_requests_for_client(&client_ip, client_mac.as_deref())?;
+        .call(move |db| db.list_bypass_requests_for_client(&ip, mac.as_deref()))
+        .await?;
 
     Ok(Json(PublicMeResponse {
         client_ip,
@@ -520,7 +555,11 @@ async fn create_bypass_request(
     }
 
     let client_ip = extract_client_ip(&headers, peer);
-    let pending_count = state.db.count_pending_requests_for_ip(&client_ip)?;
+    let ip = client_ip.clone();
+    let pending_count = state
+        .db
+        .call(move |db| db.count_pending_requests_for_ip(&ip))
+        .await?;
     if pending_count >= 3 {
         return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
@@ -532,24 +571,22 @@ async fn create_bypass_request(
     };
     let resolved_mac = arp_mac.or(user_mac);
 
-    let device_name = payload
-        .device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let reason = payload
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let device_name = non_empty(payload.device_name);
+    let reason = non_empty(payload.reason);
+    let duration_minutes = payload.duration_minutes;
 
-    let created = state.db.create_bypass_request(
-        &client_ip,
-        resolved_mac.as_deref(),
-        device_name,
-        reason,
-        payload.duration_minutes,
-    )?;
+    let created = state
+        .db
+        .call(move |db| {
+            db.create_bypass_request(
+                &client_ip,
+                resolved_mac.as_deref(),
+                device_name.as_deref(),
+                reason.as_deref(),
+                duration_minutes,
+            )
+        })
+        .await?;
 
     info!(
         "New bypass request #{} from {} (MAC: {:?}) for {} min",
@@ -564,15 +601,19 @@ async fn get_stats(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<DashboardStatsResponse>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
 
-    let stats = state.db.get_stats()?;
+    let stats = state.db.call(|db| db.get_stats()).await?;
     let (blocked_rules_count, allowed_rules_count) = state.filter.count_rules();
     let cache_entries = state.dns_server.cache().entry_count().await;
-    let pending_requests_count = state.db.count_pending_requests().unwrap_or_else(|e| {
-        warn!("Failed to count pending bypass requests: {e:#}");
-        0
-    });
+    let pending_requests_count = state
+        .db
+        .call(|db| db.count_pending_requests())
+        .await
+        .unwrap_or_else(|e| {
+            warn!("Failed to count pending bypass requests: {e:#}");
+            0
+        });
     let active_bypasses_count = state.bypass.list_active().len();
 
     Ok(Json(DashboardStatsResponse {
@@ -592,7 +633,7 @@ async fn set_pause(
     headers: HeaderMap,
     Json(payload): Json<PausePayload>,
 ) -> Result<Json<ActionResult>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
     state.filter.set_paused(payload.paused);
     info!("DNS blocking paused = {}", payload.paused);
     Ok(Json(ActionResult {
@@ -610,11 +651,12 @@ async fn get_queries(
     headers: HeaderMap,
     Query(params): Query<QueryParams>,
 ) -> Result<Json<Vec<StoredQuery>>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
     let limit = params.limit.unwrap_or(100);
     let rows = state
         .db
-        .get_queries(limit, params.search.as_deref(), params.status.as_deref())?;
+        .call(move |db| db.get_queries(limit, params.search.as_deref(), params.status.as_deref()))
+        .await?;
     Ok(Json(rows))
 }
 
@@ -622,8 +664,8 @@ async fn get_rules(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<CustomRule>>, AppError> {
-    ensure_admin(&state, &headers)?;
-    let rules = state.db.list_rules()?;
+    ensure_admin(&state, &headers).await?;
+    let rules = state.db.call(|db| db.list_rules()).await?;
     Ok(Json(rules))
 }
 
@@ -632,7 +674,7 @@ async fn add_rule(
     headers: HeaderMap,
     Json(payload): Json<RulePayload>,
 ) -> Result<Json<ActionResult>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
     let domain = payload
         .domain
         .trim()
@@ -646,7 +688,11 @@ async fn add_rule(
         _ => "block",
     };
 
-    state.db.upsert_rule(&domain, rule_type)?;
+    let d = domain.clone();
+    state
+        .db
+        .call(move |db| db.upsert_rule(&d, rule_type))
+        .await?;
 
     if rule_type == "allow" {
         state.filter.remove_blocked(&domain);
@@ -667,8 +713,9 @@ async fn delete_rule(
     headers: HeaderMap,
     Path(domain): Path<String>,
 ) -> Result<Json<ActionResult>, AppError> {
-    ensure_admin(&state, &headers)?;
-    state.db.delete_rule(&domain)?;
+    ensure_admin(&state, &headers).await?;
+    let d = domain.clone();
+    state.db.call(move |db| db.delete_rule(&d)).await?;
     state.filter.remove_blocked(&domain);
     state.filter.remove_allowed(&domain);
 
@@ -682,8 +729,8 @@ async fn get_lists(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<BlocklistRecord>>, AppError> {
-    ensure_admin(&state, &headers)?;
-    let lists = state.db.list_blocklists()?;
+    ensure_admin(&state, &headers).await?;
+    let lists = state.db.call(|db| db.list_blocklists()).await?;
     Ok(Json(lists))
 }
 
@@ -692,11 +739,12 @@ async fn add_list(
     headers: HeaderMap,
     Json(payload): Json<AddListPayload>,
 ) -> Result<Json<ActionResult>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
     if payload.name.trim().is_empty() || !payload.url.trim().starts_with("http") {
         return Err(StatusCode::BAD_REQUEST.into());
     }
-    let id = match state.db.add_blocklist(&payload.name, &payload.url) {
+    let (name, url) = (payload.name.clone(), payload.url.clone());
+    let id = match state.db.call(move |db| db.add_blocklist(&name, &url)).await {
         Ok(id) => id,
         Err(e) if is_constraint_violation(&e) => return Err(StatusCode::CONFLICT.into()),
         Err(e) => return Err(e.into()),
@@ -704,7 +752,11 @@ async fn add_list(
 
     match state.filter.load_from_url(payload.url.trim()).await {
         Ok(count) => {
-            if let Err(e) = state.db.update_blocklist_count(id, count) {
+            if let Err(e) = state
+                .db
+                .call(move |db| db.update_blocklist_count(id, count))
+                .await
+            {
                 warn!("Failed to store rule count for new blocklist #{id}: {e:#}");
             }
         }
@@ -723,8 +775,12 @@ async fn toggle_list(
     Path(id): Path<i64>,
     Json(payload): Json<ToggleListPayload>,
 ) -> Result<Json<ActionResult>, AppError> {
-    ensure_admin(&state, &headers)?;
-    state.db.toggle_blocklist(id, payload.enabled)?;
+    ensure_admin(&state, &headers).await?;
+    let enabled = payload.enabled;
+    state
+        .db
+        .call(move |db| db.toggle_blocklist(id, enabled))
+        .await?;
 
     let db = state.db.clone();
     let filter = state.filter.clone();
@@ -745,8 +801,8 @@ async fn delete_list(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<ActionResult>, AppError> {
-    ensure_admin(&state, &headers)?;
-    state.db.delete_blocklist(id)?;
+    ensure_admin(&state, &headers).await?;
+    state.db.call(move |db| db.delete_blocklist(id)).await?;
 
     let db = state.db.clone();
     let filter = state.filter.clone();
@@ -766,7 +822,7 @@ async fn refresh_lists(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<ActionResult>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
     let count = reload_all_filters(&state.db, &state.filter).await?;
 
     Ok(Json(ActionResult {
@@ -781,7 +837,7 @@ async fn admin_clients(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<KnownClient>>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
     state.arp.refresh().await;
 
     let mut merged: BTreeMap<String, (Option<String>, i64)> = BTreeMap::new();
@@ -789,7 +845,7 @@ async fn admin_clients(
         merged.insert(ip, (Some(mac), 0));
     }
 
-    let recent = state.db.list_recent_clients()?;
+    let recent = state.db.call(|db| db.list_recent_clients()).await?;
     for (ip, mac, count) in recent {
         merged
             .entry(ip)
@@ -823,8 +879,8 @@ async fn admin_list_bypass_requests(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<BypassRequest>>, AppError> {
-    ensure_admin(&state, &headers)?;
-    let list = state.db.list_all_bypass_requests()?;
+    ensure_admin(&state, &headers).await?;
+    let list = state.db.call(|db| db.list_all_bypass_requests()).await?;
     Ok(Json(list))
 }
 
@@ -834,10 +890,11 @@ async fn admin_approve_bypass_request(
     Path(id): Path<i64>,
     Json(payload): Json<ApproveBypassPayload>,
 ) -> Result<Json<ClientBypass>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
     let req = state
         .db
-        .get_bypass_request(id)?
+        .call(move |db| db.get_bypass_request(id))
+        .await?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let minutes = payload
@@ -846,23 +903,25 @@ async fn admin_approve_bypass_request(
         .clamp(1, 10_080);
     let expires_at = Some(Utc::now() + Duration::minutes(minutes));
 
-    let bypass = state.db.create_bypass(
-        Some(&req.client_ip),
-        req.client_mac.as_deref(),
-        req.device_name.as_deref(),
-        req.reason.as_deref(),
-        "request",
-        expires_at,
-    )?;
-
-    let admin_note = payload
-        .admin_note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    state.db.decide_bypass_request(id, "approved", admin_note)?;
-
-    sync_bypasses(&state.db, &state.bypass)?;
+    let admin_note = non_empty(payload.admin_note);
+    let bypass_mgr = state.bypass.clone();
+    let r = req.clone();
+    let bypass = state
+        .db
+        .call(move |db| {
+            let bypass = db.create_bypass(
+                Some(&r.client_ip),
+                r.client_mac.as_deref(),
+                r.device_name.as_deref(),
+                r.reason.as_deref(),
+                "request",
+                expires_at,
+            )?;
+            db.decide_bypass_request(id, "approved", admin_note.as_deref())?;
+            sync_bypasses(db, &bypass_mgr)?;
+            Ok(bypass)
+        })
+        .await?;
     info!(
         "Approved bypass request #{} -> bypass #{} for IP {} (MAC: {:?}) for {} min",
         id, bypass.id, req.client_ip, req.client_mac, minutes
@@ -876,18 +935,18 @@ async fn admin_reject_bypass_request(
     Path(id): Path<i64>,
     Json(payload): Json<RejectBypassPayload>,
 ) -> Result<Json<ActionResult>, AppError> {
-    ensure_admin(&state, &headers)?;
-    let _req = state
+    ensure_admin(&state, &headers).await?;
+    state
         .db
-        .get_bypass_request(id)?
+        .call(move |db| db.get_bypass_request(id))
+        .await?
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let admin_note = payload
-        .admin_note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    state.db.decide_bypass_request(id, "rejected", admin_note)?;
+    let admin_note = non_empty(payload.admin_note);
+    state
+        .db
+        .call(move |db| db.decide_bypass_request(id, "rejected", admin_note.as_deref()))
+        .await?;
 
     Ok(Json(ActionResult {
         ok: true,
@@ -899,8 +958,8 @@ async fn admin_list_bypasses(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ClientBypass>>, AppError> {
-    ensure_admin(&state, &headers)?;
-    let list = state.db.list_active_bypasses()?;
+    ensure_admin(&state, &headers).await?;
+    let list = state.db.call(|db| db.list_active_bypasses()).await?;
     Ok(Json(list))
 }
 
@@ -909,7 +968,7 @@ async fn admin_create_bypass(
     headers: HeaderMap,
     Json(payload): Json<CreateAdminBypassPayload>,
 ) -> Result<Json<ClientBypass>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
 
     let clean_ip = match payload.client_ip.as_deref().map(str::trim) {
         Some("") | None => None,
@@ -934,27 +993,25 @@ async fn admin_create_bypass(
         _ => None, // Unbefristet
     };
 
-    let device_name = payload
-        .device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let reason = payload
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let device_name = non_empty(payload.device_name);
+    let reason = non_empty(payload.reason);
 
-    let bypass = state.db.create_bypass(
-        clean_ip.as_deref(),
-        clean_mac.as_deref(),
-        device_name,
-        reason,
-        "admin",
-        expires_at,
-    )?;
-
-    sync_bypasses(&state.db, &state.bypass)?;
+    let bypass_mgr = state.bypass.clone();
+    let bypass = state
+        .db
+        .call(move |db| {
+            let bypass = db.create_bypass(
+                clean_ip.as_deref(),
+                clean_mac.as_deref(),
+                device_name.as_deref(),
+                reason.as_deref(),
+                "admin",
+                expires_at,
+            )?;
+            sync_bypasses(db, &bypass_mgr)?;
+            Ok(bypass)
+        })
+        .await?;
     info!(
         "Admin created bypass #{} for IP={:?}, MAC={:?}",
         bypass.id, bypass.client_ip, bypass.client_mac
@@ -967,9 +1024,15 @@ async fn admin_revoke_bypass(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<ActionResult>, AppError> {
-    ensure_admin(&state, &headers)?;
-    state.db.revoke_bypass(id)?;
-    sync_bypasses(&state.db, &state.bypass)?;
+    ensure_admin(&state, &headers).await?;
+    let bypass_mgr = state.bypass.clone();
+    state
+        .db
+        .call(move |db| {
+            db.revoke_bypass(id)?;
+            sync_bypasses(db, &bypass_mgr)
+        })
+        .await?;
     Ok(Json(ActionResult {
         ok: true,
         message: "Freigabe widerrufen".to_string(),
@@ -998,8 +1061,8 @@ async fn admin_list_local_dns(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<LocalDnsRecord>>, AppError> {
-    ensure_admin(&state, &headers)?;
-    let records = state.db.list_local_dns()?;
+    ensure_admin(&state, &headers).await?;
+    let records = state.db.call(|db| db.list_local_dns()).await?;
     Ok(Json(records))
 }
 
@@ -1008,7 +1071,7 @@ async fn admin_upsert_local_dns(
     headers: HeaderMap,
     Json(payload): Json<UpsertLocalDnsPayload>,
 ) -> Result<Json<LocalDnsRecord>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
 
     let domain = payload
         .domain
@@ -1038,10 +1101,15 @@ async fn admin_upsert_local_dns(
 
     let ttl = payload.ttl.unwrap_or(300).clamp(10, 86400) as u32;
 
+    let store = state.local_dns.clone();
     let record = state
         .db
-        .upsert_local_dns(&domain, &record_type, &clean_value, ttl)?;
-    sync_local_dns(&state.db, &state.local_dns)?;
+        .call(move |db| {
+            let record = db.upsert_local_dns(&domain, &record_type, &clean_value, ttl)?;
+            sync_local_dns(db, &store)?;
+            Ok(record)
+        })
+        .await?;
 
     info!(
         "Upserted Local DNS record #{}: {} {} -> {} (ttl={}s)",
@@ -1055,9 +1123,15 @@ async fn admin_delete_local_dns(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<ActionResult>, AppError> {
-    ensure_admin(&state, &headers)?;
-    state.db.delete_local_dns(id)?;
-    sync_local_dns(&state.db, &state.local_dns)?;
+    ensure_admin(&state, &headers).await?;
+    let store = state.local_dns.clone();
+    state
+        .db
+        .call(move |db| {
+            db.delete_local_dns(id)?;
+            sync_local_dns(db, &store)
+        })
+        .await?;
     Ok(Json(ActionResult {
         ok: true,
         message: "Local DNS record deleted".to_string(),
@@ -1068,7 +1142,7 @@ async fn admin_get_upstreams(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<UpstreamsResponse>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
     Ok(Json(UpstreamsResponse {
         upstreams: state.dns_server.current_upstreams(),
     }))
@@ -1079,7 +1153,7 @@ async fn admin_set_upstreams(
     headers: HeaderMap,
     Json(payload): Json<UpdateUpstreamsPayload>,
 ) -> Result<Json<UpdateUpstreamsResponse>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
 
     let cleaned: Vec<String> = payload
         .upstreams
@@ -1098,7 +1172,11 @@ async fn admin_set_upstreams(
         Arc::new(UpstreamResolver::new(&cleaned).map_err(|_| StatusCode::BAD_REQUEST)?);
     let active = new_resolver.configured_upstreams();
 
-    state.db.set_upstreams_setting(&active)?;
+    let to_store = active.clone();
+    state
+        .db
+        .call(move |db| db.set_upstreams_setting(&to_store))
+        .await?;
 
     state.dns_server.replace_upstream(new_resolver);
     info!("Updated live DNS upstreams: {:?}", active);
@@ -1114,7 +1192,7 @@ async fn admin_test_upstream(
     headers: HeaderMap,
     Json(payload): Json<TestUpstreamPayload>,
 ) -> Result<Json<TestUpstreamResponse>, AppError> {
-    ensure_admin(&state, &headers)?;
+    ensure_admin(&state, &headers).await?;
 
     let trimmed = payload.upstream.trim();
     if trimmed.is_empty() {
@@ -1155,7 +1233,7 @@ async fn ws_handler(
     let Some(t) = token else {
         return Err(StatusCode::UNAUTHORIZED.into());
     };
-    if !state.db.validate_session(&t)? {
+    if !state.db.call(move |db| db.validate_session(&t)).await? {
         return Err(StatusCode::UNAUTHORIZED.into());
     }
     Ok(ws.on_upgrade(move |socket| handle_ws(socket, state)))

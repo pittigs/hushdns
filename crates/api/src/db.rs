@@ -3,11 +3,12 @@ use chrono::{DateTime, Duration, Utc};
 use dns_blocker_core::bypass::ClientBypass;
 use dns_blocker_core::local_dns::LocalDnsRecord;
 use dns_blocker_core::server::{QueryEvent, QueryStatus};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tracing::{error, info};
 
 pub const HAGEZI_PRO_PLUS_URL: &str =
@@ -94,13 +95,93 @@ pub struct BypassRequest {
     pub admin_note: Option<String>,
 }
 
+/// Number of read-only connections opened next to the single writer.
+const READER_POOL_SIZE: usize = 3;
+
+/// SQLite access split into one writer and a small pool of read-only
+/// connections. WAL mode lets the readers run while the batch query logger
+/// (or an admin write) holds the writer, so dashboard reads never queue
+/// behind log inserts.
+///
+/// All methods are synchronous and may block; async code must go through
+/// [`Database::call`], which runs them on tokio's blocking thread pool.
 #[derive(Clone)]
 pub struct Database {
-    conn: Arc<Mutex<Connection>>,
+    pool: Arc<Pool>,
+}
+
+struct Pool {
+    writer: Mutex<Connection>,
+    /// Empty for in-memory databases: each `:memory:` connection would be a
+    /// separate database, so reads fall back to the writer connection.
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicUsize,
+}
+
+fn lock(m: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_in_memory(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.is_empty() || s == ":memory:" || s.contains("mode=memory")
+}
+
+fn open_reader(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA query_only = ON;",
+    )?;
+    Ok(conn)
 }
 
 impl Database {
+    /// Connection for writes (and for reads inside a write).
+    fn writer(&self) -> MutexGuard<'_, Connection> {
+        lock(&self.pool.writer)
+    }
+
+    /// A read-only connection: the first idle reader starting from a
+    /// round-robin offset, otherwise wait for one. Falls back to the writer
+    /// for in-memory databases.
+    fn reader(&self) -> MutexGuard<'_, Connection> {
+        let readers = &self.pool.readers;
+        if readers.is_empty() {
+            return self.writer();
+        }
+        let start = self.pool.next_reader.fetch_add(1, Ordering::Relaxed);
+        for i in 0..readers.len() {
+            match readers[(start + i) % readers.len()].try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+        }
+        lock(&readers[start % readers.len()])
+    }
+
+    /// Run blocking database work on tokio's blocking pool so async
+    /// handlers never stall a runtime worker thread on SQLite.
+    pub async fn call<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Database) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || f(&db))
+            .await
+            .map_err(|e| anyhow::anyhow!("database task failed: {e}"))?
+    }
+
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
 
         // High-concurrency SQLite settings
@@ -229,8 +310,20 @@ impl Database {
             info!("Seeded default blocklist into SQLite (HaGeZi Multi PRO++ enabled)");
         }
 
+        let readers = if is_in_memory(path) {
+            Vec::new()
+        } else {
+            (0..READER_POOL_SIZE)
+                .map(|_| open_reader(path).map(Mutex::new))
+                .collect::<Result<Vec<_>>>()?
+        };
+
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            pool: Arc::new(Pool {
+                writer: Mutex::new(conn),
+                readers,
+                next_reader: AtomicUsize::new(0),
+            }),
         })
     }
 
@@ -238,7 +331,7 @@ impl Database {
         if events.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.writer();
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -271,7 +364,7 @@ impl Database {
     }
 
     pub fn get_stats(&self) -> Result<StatsSnapshot> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
 
         let (total, blocked, bypassed, cached, forwarded, local, error, avg_latency): (
             i64,
@@ -429,7 +522,7 @@ impl Database {
         search: Option<&str>,
         status: Option<&str>,
     ) -> Result<Vec<StoredQuery>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let search_pattern = search
             .filter(|s| !s.trim().is_empty())
             .map(|s| format!("%{}%", s.trim().to_ascii_lowercase()));
@@ -480,7 +573,7 @@ impl Database {
     }
 
     pub fn list_rules(&self) -> Result<Vec<CustomRule>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             "SELECT id, domain, rule_type, created_at FROM custom_rules ORDER BY id DESC",
         )?;
@@ -500,7 +593,7 @@ impl Database {
     }
 
     pub fn upsert_rule(&self, domain: &str, rule_type: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         conn.execute(
             "INSERT INTO custom_rules (domain, rule_type, created_at)
@@ -512,14 +605,14 @@ impl Database {
     }
 
     pub fn delete_rule(&self, domain: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         conn.execute("DELETE FROM custom_rules WHERE domain = ?1", params![clean])?;
         Ok(())
     }
 
     pub fn list_blocklists(&self) -> Result<Vec<BlocklistRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             "SELECT id, name, url, enabled, rule_count, last_updated FROM blocklists ORDER BY id ASC",
         )?;
@@ -542,7 +635,7 @@ impl Database {
     }
 
     pub fn add_blocklist(&self, name: &str, url: &str) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute(
             "INSERT INTO blocklists (name, url, enabled) VALUES (?1, ?2, 1)",
             params![name.trim(), url.trim()],
@@ -551,7 +644,7 @@ impl Database {
     }
 
     pub fn update_blocklist_count(&self, id: i64, count: usize) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute(
             "UPDATE blocklists SET rule_count = ?1, last_updated = ?2 WHERE id = ?3",
             params![count as i64, Utc::now().to_rfc3339(), id],
@@ -560,7 +653,7 @@ impl Database {
     }
 
     pub fn toggle_blocklist(&self, id: i64, enabled: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute(
             "UPDATE blocklists SET enabled = ?1 WHERE id = ?2",
             params![if enabled { 1 } else { 0 }, id],
@@ -569,7 +662,7 @@ impl Database {
     }
 
     pub fn delete_blocklist(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute("DELETE FROM blocklists WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -577,7 +670,7 @@ impl Database {
     // --- Settings & Admin Auth Sessions ---
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let val = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
@@ -589,7 +682,7 @@ impl Database {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -611,7 +704,7 @@ impl Database {
     }
 
     pub fn create_session(&self, token: &str, ttl_hours: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let now = Utc::now();
         let expires = now + Duration::hours(ttl_hours);
         conn.execute(
@@ -622,8 +715,8 @@ impl Database {
     }
 
     pub fn validate_session(&self, token: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let expires_str: Option<String> = conn
+        let expires_str: Option<String> = self
+            .reader()
             .query_row(
                 "SELECT expires_at FROM admin_sessions WHERE token = ?1",
                 params![token],
@@ -640,16 +733,13 @@ impl Database {
         if exp.with_timezone(&Utc) > Utc::now() {
             Ok(true)
         } else {
-            let _ = conn.execute(
-                "DELETE FROM admin_sessions WHERE token = ?1",
-                params![token],
-            );
+            self.delete_session(token)?;
             Ok(false)
         }
     }
 
     pub fn delete_session(&self, token: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute(
             "DELETE FROM admin_sessions WHERE token = ?1",
             params![token],
@@ -658,7 +748,7 @@ impl Database {
     }
 
     pub fn prune_expired_sessions(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute(
             "DELETE FROM admin_sessions WHERE expires_at <= ?1",
             params![Utc::now().to_rfc3339()],
@@ -668,14 +758,14 @@ impl Database {
 
     /// Log out every admin session (used after an explicit password reset).
     pub fn delete_all_sessions(&self) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         Ok(conn.execute("DELETE FROM admin_sessions", [])?)
     }
 
     // --- Client Bypasses ---
 
     pub fn list_active_bypasses(&self) -> Result<Vec<ClientBypass>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let now = Utc::now();
         let mut stmt = conn.prepare(
             "SELECT id, client_ip, client_mac, device_name, reason, created_by, created_at, expires_at
@@ -733,7 +823,7 @@ impl Database {
         created_by: &str,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<ClientBypass> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let now = Utc::now();
         let exp_str = expires_at.map(|dt| dt.to_rfc3339());
         conn.execute(
@@ -763,7 +853,7 @@ impl Database {
     }
 
     pub fn revoke_bypass(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute(
             "UPDATE client_bypasses SET revoked = 1 WHERE id = ?1",
             params![id],
@@ -781,7 +871,7 @@ impl Database {
         reason: Option<&str>,
         duration_minutes: i64,
     ) -> Result<BypassRequest> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO bypass_requests (client_ip, client_mac, device_name, reason, duration_minutes, status, created_at)
@@ -804,7 +894,7 @@ impl Database {
     }
 
     pub fn count_pending_requests_for_ip(&self, client_ip: &str) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM bypass_requests WHERE client_ip = ?1 AND status = 'pending'",
             params![client_ip],
@@ -814,7 +904,7 @@ impl Database {
     }
 
     pub fn count_pending_requests(&self) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM bypass_requests WHERE status = 'pending'",
             [],
@@ -828,7 +918,7 @@ impl Database {
         client_ip: &str,
         client_mac: Option<&str>,
     ) -> Result<Vec<BypassRequest>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note
              FROM bypass_requests
@@ -844,7 +934,7 @@ impl Database {
     }
 
     pub fn list_all_bypass_requests(&self) -> Result<Vec<BypassRequest>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note
              FROM bypass_requests
@@ -860,7 +950,7 @@ impl Database {
     }
 
     pub fn get_bypass_request(&self, id: i64) -> Result<Option<BypassRequest>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let req = conn
             .query_row(
                 "SELECT id, client_ip, client_mac, device_name, reason, duration_minutes, status, created_at, decided_at, admin_note
@@ -878,7 +968,7 @@ impl Database {
         status: &str,
         admin_note: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute(
             "UPDATE bypass_requests SET status = ?1, decided_at = ?2, admin_note = ?3 WHERE id = ?4",
             params![status, Utc::now().to_rfc3339(), admin_note, id],
@@ -887,7 +977,7 @@ impl Database {
     }
 
     pub fn list_recent_clients(&self) -> Result<Vec<(String, Option<String>, i64)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             "SELECT client_ip, MAX(client_mac) as mac, COUNT(*) as cnt
              FROM query_logs
@@ -912,7 +1002,7 @@ impl Database {
     // --- Local DNS Records ---
 
     pub fn list_local_dns(&self) -> Result<Vec<LocalDnsRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             "SELECT id, domain, record_type, value, ttl, created_at
              FROM local_dns_records
@@ -933,7 +1023,7 @@ impl Database {
         value: &str,
         ttl: u32,
     ) -> Result<LocalDnsRecord> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let clean_domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         let clean_type = record_type.trim().to_ascii_uppercase();
         let clean_value = value.trim().to_string();
@@ -961,19 +1051,32 @@ impl Database {
     }
 
     pub fn delete_local_dns(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute("DELETE FROM local_dns_records WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn prune_old_queries(&self, days: i64) -> Result<usize> {
         let cutoff = (Utc::now() - Duration::days(days.max(0))).to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let deleted = conn.execute(
             "DELETE FROM query_logs WHERE timestamp < ?1",
             params![cutoff],
         )?;
         Ok(deleted)
+    }
+
+    /// Write the buffered events on the blocking pool (writer connection only,
+    /// so concurrent dashboard reads are unaffected).
+    async fn flush_batch(&self, buffer: &mut Vec<QueryEvent>) {
+        if buffer.is_empty() {
+            return;
+        }
+        let batch = std::mem::replace(buffer, Vec::with_capacity(64));
+        let n = batch.len();
+        if let Err(e) = self.call(move |db| db.insert_queries(&batch)).await {
+            error!("Failed to write {n} query log entries: {e:#}");
+        }
     }
 
     /// Spawn a background worker that batches QueryEvents into SQLite so DNS never blocks.
@@ -992,25 +1095,20 @@ impl Database {
                             Ok(ev) => {
                                 buffer.push(ev);
                                 if buffer.len() >= 64 {
-                                    if let Err(e) = self.insert_queries(&buffer) {
-                                        error!("Failed to batch insert queries: {}", e);
-                                    }
-                                    buffer.clear();
+                                    self.flush_batch(&mut buffer).await;
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                                 error!("Query logger lagged by {} events", n);
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                self.flush_batch(&mut buffer).await;
+                                break;
+                            }
                         }
                     }
                     _ = flush_interval.tick() => {
-                        if !buffer.is_empty() {
-                            if let Err(e) = self.insert_queries(&buffer) {
-                                error!("Failed to flush queries: {}", e);
-                            }
-                            buffer.clear();
-                        }
+                        self.flush_batch(&mut buffer).await;
                     }
                 }
             }
@@ -1066,6 +1164,85 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn test_file_db_opens_reader_pool_memory_db_does_not() {
+        let path = temp_db_path("pool_size");
+        cleanup_db_files(&path);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.pool.readers.len(), READER_POOL_SIZE);
+        drop(db);
+        cleanup_db_files(&path);
+
+        let mem = Database::open(":memory:").unwrap();
+        assert!(mem.pool.readers.is_empty());
+        // Reads and writes share the single in-memory connection
+        mem.set_setting("k", "v").unwrap();
+        assert_eq!(mem.get_setting("k").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn test_reads_do_not_wait_for_writer() {
+        let path = temp_db_path("concurrent_reads");
+        cleanup_db_files(&path);
+        let db = Database::open(&path).unwrap();
+        db.set_setting("k", "v").unwrap();
+
+        // Simulate the query logger holding the writer inside a transaction
+        let mut writer = db.writer();
+        let tx = writer.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('uncommitted', 'x')",
+            [],
+        )
+        .unwrap();
+
+        let reader_db = db.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let v = reader_db.get_setting("k").unwrap();
+            let uncommitted = reader_db.get_setting("uncommitted").unwrap();
+            let stats = reader_db.get_stats().unwrap();
+            done_tx.send((v, uncommitted, stats.total_queries)).unwrap();
+        });
+        let (v, uncommitted, total) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("reader blocked behind the writer");
+        assert_eq!(v.as_deref(), Some("v"));
+        assert_eq!(uncommitted, None, "readers must not see uncommitted data");
+        assert_eq!(total, 0);
+
+        tx.commit().unwrap();
+        drop(writer);
+        assert_eq!(
+            db.get_setting("uncommitted").unwrap().as_deref(),
+            Some("x"),
+            "committed writes are visible to readers"
+        );
+        drop(db);
+        cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn test_reader_connections_are_read_only() {
+        let path = temp_db_path("read_only");
+        cleanup_db_files(&path);
+        let db = Database::open(&path).unwrap();
+        let err = db
+            .reader()
+            .execute("INSERT INTO settings (key, value) VALUES ('a', 'b')", []);
+        assert!(err.is_err());
+        drop(db);
+        cleanup_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn test_call_runs_on_blocking_pool() {
+        let db = Database::open(":memory:").unwrap();
+        db.call(|db| db.set_setting("k", "v")).await.unwrap();
+        let v = db.call(|db| db.get_setting("k")).await.unwrap();
+        assert_eq!(v.as_deref(), Some("v"));
     }
 
     #[test]
