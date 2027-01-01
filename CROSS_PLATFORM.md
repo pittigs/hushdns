@@ -36,7 +36,7 @@ For a single platform, add `--load` and omit the other platforms. For a publishe
 
 ## 2. Cross-compiling with the `cross` CLI
 
-For local builds without Docker. `cross` runs each build inside a container with the right toolchain:
+For local builds without installing toolchains. `cross` runs each build inside a container with the right toolchain, so it needs Docker or Podman:
 
 ```bash
 cargo install cross --git https://github.com/cross-rs/cross

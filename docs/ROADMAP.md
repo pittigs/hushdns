@@ -15,6 +15,15 @@ Status: **all phases implemented and all review findings fixed (2026-12-11)**; t
 | 6 Performance | ✅ | Metrics (`/api/admin/metrics`), DoH keep-warm, prefetch, serve-stale, optional upstream racing, dashboard rollups (1.5 M rows: 3.14 s → 6.7 ms), assets cache headers. 6j not needed. |
 | 7 Your idea | ⏳ | Waiting for your idea. |
 
+### Next steps (2027-01-01)
+
+1. **Merge the bug fixes** for issues #18–#36, in this order: lists (#38), DNS and upstream, API and operations; the frontend PR (#39) is independent.
+2. **Hardening round:** limits for public endpoints and clients, then a second independent review.
+3. **Dependencies:** merge the green Dependabot PRs in small groups; axum 0.8, Vitest 5 and the Vite React plugin 6 need code or configuration changes and get their own PRs.
+4. **Test on real hardware:** Docker image (port 53 as non-root, `docker stop`), systemd unit on a Raspberry Pi, MAC detection in the LAN, the web UI in a browser.
+5. **Release `v0.1.0-rc1`**, run it at home for one to two weeks, then publish `v0.1.0`.
+6. **Afterwards, by benefit:** failover on SERVFAIL, remaining TTL in cached answers, NODATA instead of NXDOMAIN for blocked non-address types, settings per client group.
+
 ### Independent review (3g) findings
 
 | # | Severity | Finding | Status |

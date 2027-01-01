@@ -12,6 +12,7 @@ use hushdns_core::upstream::{set_bootstrap_servers, UpstreamResolver, DEFAULT_DN
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{info, warn};
 
 #[derive(Parser, Debug)]
@@ -217,7 +218,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Start non-blocking SQLite batch logger
-    db.clone().spawn_logger(log_rx);
+    let (stop_logger, logger_stopped) = tokio::sync::oneshot::channel::<()>();
+    let logger = db.clone().spawn_logger(log_rx, async {
+        let _ = logger_stopped.await;
+    });
 
     let api_state = AppState {
         db,
@@ -236,15 +240,60 @@ async fn main() -> anyhow::Result<()> {
     let dns_addr = SocketAddr::new(args.listen_addr, args.dns_port);
     let web_addr = SocketAddr::new(args.listen_addr, args.web_port);
 
-    let dns_task = tokio::spawn(async move { dns_server.run(dns_addr).await });
-    let web_task = tokio::spawn(async move { hushdns_api::serve(web_addr, api_state).await });
+    let (stop_web, web_stopped) = tokio::sync::oneshot::channel::<()>();
+    let web_stop = async {
+        let _ = web_stopped.await;
+    };
+    let mut dns_task = tokio::spawn(async move { dns_server.run(dns_addr).await });
+    let mut web_task =
+        tokio::spawn(async move { hushdns_api::serve(web_addr, api_state, web_stop).await });
 
-    tokio::select! {
-        res = dns_task => res??,
-        res = web_task => res??,
+    let result = tokio::select! {
+        res = &mut dns_task => res.map_err(Into::into).and_then(|r| r),
+        res = &mut web_task => res.map_err(Into::into).and_then(|r| r),
+        signal = shutdown_signal() => signal.map(|name| info!("{name} received, shutting down")),
+    };
+
+    // Take no new queries, finish the web requests, then store the query log.
+    dns_task.abort();
+    let _ = stop_web.send(());
+    if !web_task.is_finished() {
+        let _ = tokio::time::timeout(WEB_SHUTDOWN_TIMEOUT, &mut web_task).await;
     }
+    let _ = stop_logger.send(());
+    if tokio::time::timeout(LOG_FLUSH_TIMEOUT, logger)
+        .await
+        .is_err()
+    {
+        warn!("The last query log entries could not be stored in time");
+    }
+    result
+}
 
-    Ok(())
+/// Time for open web requests at shutdown (live views never end by themselves).
+const WEB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Together well under the 10 s after which `docker stop` kills the process.
+const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolves when the process is asked to stop (Ctrl+C, `docker stop`,
+/// systemd). Without a handler, Linux ignores SIGTERM for PID 1, which
+/// hushdns is in a container.
+async fn shutdown_signal() -> anyhow::Result<&'static str> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        tokio::select! {
+            _ = term.recv() => Ok("SIGTERM"),
+            _ = int.recv() => Ok("SIGINT"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok("Ctrl+C")
+    }
 }
 
 fn resolve_initial_upstreams(

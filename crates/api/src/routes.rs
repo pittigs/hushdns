@@ -16,7 +16,7 @@ use chrono::{Duration, Utc};
 use hushdns_core::arp::{normalize_mac, ArpTable};
 use hushdns_core::bypass::{BypassManager, ClientBypass};
 use hushdns_core::domain::normalize_domain;
-use hushdns_core::filter::FilterEngine;
+use hushdns_core::filter::{is_list_url, FilterEngine};
 use hushdns_core::local_dns::{LocalDnsRecord, LocalDnsStore};
 use hushdns_core::server::DnsServer;
 use hushdns_core::upstream::{test_upstream, UpstreamProtocol, UpstreamResolver};
@@ -705,12 +705,11 @@ async fn create_bypass_request(
     }
 
     let client_ip = extract_client_ip(&headers, peer, state.trust_proxy_headers);
-    if !state
-        .bypass_request_limiter
-        .try_acquire(&throttle_key(&client_ip), std::time::Instant::now())
-    {
+    let (limiter, key) = (&state.bypass_request_limiter, throttle_key(&client_ip));
+    let now = std::time::Instant::now();
+    if !limiter.try_acquire(&key, now) {
         warn!("Bypass request rate limit hit for {client_ip}");
-        return Err(StatusCode::TOO_MANY_REQUESTS.into());
+        return Err(AppError::RetryAfter(limiter.retry_after(&key, now)));
     }
     let ip = client_ip.clone();
     let pending_count = state
@@ -718,6 +717,7 @@ async fn create_bypass_request(
         .call(move |db| db.count_pending_requests_for_ip(&ip))
         .await?;
     if pending_count >= 3 {
+        // No Retry-After: this ends when an admin decides, not with time.
         return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
 
@@ -852,7 +852,8 @@ async fn add_rule(
         .ok_or(StatusCode::BAD_REQUEST)?;
     let rule_type = match payload.rule_type.as_str() {
         "allow" | "whitelist" => "allow",
-        _ => "block",
+        "block" | "blacklist" => "block",
+        _ => return Err(StatusCode::BAD_REQUEST.into()),
     };
 
     let d = domain.clone();
@@ -908,7 +909,7 @@ async fn add_list(
     Json(payload): Json<AddListPayload>,
 ) -> Result<Json<ListActionResult>, AppError> {
     ensure_admin(&state, &headers).await?;
-    if payload.name.trim().is_empty() || !payload.url.trim().starts_with("http") {
+    if payload.name.trim().is_empty() || !is_list_url(payload.url.trim()) {
         return Err(StatusCode::BAD_REQUEST.into());
     }
     let (name, url) = (payload.name.clone(), payload.url.clone());
@@ -1056,6 +1057,9 @@ async fn admin_list_bypass_requests(
     Ok(Json(list))
 }
 
+/// Durations an admin may grant: one minute to one week.
+const BYPASS_MINUTES: std::ops::RangeInclusive<i64> = 1..=10_080;
+
 async fn admin_approve_bypass_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1069,10 +1073,10 @@ async fn admin_approve_bypass_request(
         .await?
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let minutes = payload
-        .duration_minutes
-        .unwrap_or(req.duration_minutes)
-        .clamp(1, 10_080);
+    let minutes = payload.duration_minutes.unwrap_or(req.duration_minutes);
+    if !BYPASS_MINUTES.contains(&minutes) {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
     let expires_at = Some(Utc::now() + Duration::minutes(minutes));
 
     let admin_note = non_empty(payload.admin_note);
@@ -1164,8 +1168,9 @@ async fn admin_create_bypass(
     }
 
     let expires_at = match payload.duration_minutes {
-        Some(m) if m > 0 => Some(Utc::now() + Duration::minutes(m.min(525_600))),
-        _ => None, // Unbefristet
+        Some(m) if BYPASS_MINUTES.contains(&m) => Some(Utc::now() + Duration::minutes(m)),
+        Some(_) => return Err(StatusCode::BAD_REQUEST.into()),
+        None => None, // Unbefristet
     };
 
     let device_name = non_empty(payload.device_name);
@@ -1949,6 +1954,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_invalid_rules_lists_and_durations_are_rejected() {
+        let (state, token) = test_app_state();
+        let app = build_router(state.clone());
+        let status = |uri: &'static str, body: &'static str| {
+            let request = admin_request(Method::POST, uri, &token, body);
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        for (uri, body) in [
+            ("/api/rules", r#"{"domain":"a.test","rule_type":"blok"}"#),
+            ("/api/rules", r#"{"domain":"a.test","rule_type":""}"#),
+            ("/api/lists", r#"{"name":"x","url":"httpfoo"}"#),
+            ("/api/lists", r#"{"name":"x","url":"http://"}"#),
+            ("/api/lists", r#"{"name":"x","url":"ftp://a.test/list"}"#),
+            (
+                "/api/admin/bypasses",
+                r#"{"client_ip":"192.168.1.9","duration_minutes":0}"#,
+            ),
+            (
+                "/api/admin/bypasses",
+                r#"{"client_ip":"192.168.1.9","duration_minutes":-5}"#,
+            ),
+            (
+                "/api/admin/bypasses",
+                r#"{"client_ip":"192.168.1.9","duration_minutes":10081}"#,
+            ),
+        ] {
+            assert_eq!(status(uri, body).await, StatusCode::BAD_REQUEST, "{body}");
+        }
+        assert!(state.db.list_active_bypasses().unwrap().is_empty());
+
+        for (uri, body) in [
+            ("/api/rules", r#"{"domain":"a.test","rule_type":"block"}"#),
+            ("/api/rules", r#"{"domain":"b.test","rule_type":"allow"}"#),
+            (
+                "/api/admin/bypasses",
+                r#"{"client_ip":"::ffff:192.168.1.9","duration_minutes":10080}"#,
+            ),
+            (
+                "/api/admin/bypasses",
+                r#"{"client_ip":"192.168.1.10","duration_minutes":null}"#,
+            ),
+        ] {
+            assert_eq!(status(uri, body).await, StatusCode::OK, "{body}");
+        }
+        let bypasses = state.db.list_active_bypasses().unwrap();
+        assert!(bypasses
+            .iter()
+            .any(|b| b.client_ip.as_deref() == Some("192.168.1.9") && b.expires_at.is_some()));
+        assert!(bypasses.iter().any(|b| b.expires_at.is_none()));
+    }
+
+    #[tokio::test]
     async fn test_deleting_own_rule_restores_the_blocklist() {
         let (state, token) = test_app_state();
         let app = build_router(state.clone());
@@ -2371,6 +2429,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = resp.headers()[header::RETRY_AFTER].to_str().unwrap();
+        let retry_after: u64 = retry_after.parse().unwrap();
+        assert!((3500..=3600).contains(&retry_after), "{retry_after}");
 
         // Another client is not affected
         let resp = app
@@ -2398,6 +2459,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!resp.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[test]

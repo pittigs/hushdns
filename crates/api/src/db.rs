@@ -1280,16 +1280,31 @@ impl Database {
     }
 
     /// Spawn a background worker that batches QueryEvents into SQLite so DNS never blocks.
+    /// Once `stop` resolves, it stores everything received so far and ends.
     pub fn spawn_logger(
         self,
         mut rx: tokio::sync::broadcast::Receiver<QueryEvent>,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut buffer: Vec<QueryEvent> = Vec::with_capacity(64);
             let mut flush_interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            tokio::pin!(stop);
 
             loop {
                 tokio::select! {
+                    _ = &mut stop => {
+                        use tokio::sync::broadcast::error::TryRecvError;
+                        loop {
+                            match rx.try_recv() {
+                                Ok(ev) => buffer.push(ev),
+                                Err(TryRecvError::Lagged(_)) => {}
+                                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                            }
+                        }
+                        self.flush_batch(&mut buffer).await;
+                        break;
+                    }
                     res = rx.recv() => {
                         match res {
                             Ok(ev) => {
@@ -1469,6 +1484,28 @@ fn map_local_dns_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalDnsRecor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn logger_stores_everything_received_before_it_stops() {
+        let db = Database::open(":memory:").unwrap();
+        let (tx, rx) = tokio::sync::broadcast::channel(1000);
+        for _ in 0..200 {
+            let event = QueryEvent {
+                timestamp: Utc::now(),
+                client_ip: "127.0.0.1".into(),
+                client_mac: None,
+                domain: "a.example".into(),
+                query_type: "A".into(),
+                status: QueryStatus::Cached,
+                upstream: None,
+                latency_ms: 0.1,
+            };
+            assert!(tx.send(event).is_ok());
+        }
+        // `tx` stays open, like the DNS server's during shutdown
+        db.clone().spawn_logger(rx, async {}).await.unwrap();
+        assert_eq!(db.get_stats().unwrap().total_queries, 200);
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);

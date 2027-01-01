@@ -254,6 +254,11 @@ fn listed_name(raw: &str) -> Option<Box<str>> {
     usable.then(|| name.into())
 }
 
+/// Whether `url` is an address that [`download_list`] can load.
+pub fn is_list_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+}
+
 /// Download and parse a blocklist. A list without any usable rule counts as
 /// an error: that is what captive portals and error pages look like.
 pub async fn download_list(url: &str) -> Result<DomainSet> {

@@ -26,14 +26,14 @@ Die gesamte Anwendung (DNS-Engine, REST/WebSocket-API und Frontend-SPA via `rust
 flowchart TD
     Client["LAN-Clients (PC, Smartphone, IoT)"] -->|DNS UDP/TCP :53 / :5335| CoreDNS["DnsServer (crates/core)"]
 
-    subgraph Rust Single Binary (hushdns)
-        CoreDNS -->|0. Lokal-DNS A/AAAA| LocalDNS["LocalDnsStore (In-Memory)"]
-        CoreDNS -->|1. IP + MAC Lookup| ARP["ArpTable (15s Background-Refresh)"]
-        CoreDNS -->|2. Ausnahme prüfen| Bypass["BypassManager (IP/MAC)"]
-        CoreDNS -->|3. Domain-Filter| Filter["FilterEngine (Allowlist vor Blocklist)"]
-        CoreDNS -->|4. TTL-Cache| Cache["Moka In-Memory Cache (10.000 Einträge)"]
-        CoreDNS -->|5. Failover-Forwarder| Upstream["UpstreamResolver (DoH / DoQ / UDP)"]
-        CoreDNS -->|6. Broadcast-Event| LogChan["Asynchroner Batch-Logger"]
+    subgraph Binary["Rust Single Binary (hushdns)"]
+        CoreDNS -->|"0: Lokal-DNS A/AAAA"| LocalDNS["LocalDnsStore (In-Memory)"]
+        CoreDNS -->|"1: IP + MAC Lookup"| ARP["ArpTable (15s Background-Refresh)"]
+        CoreDNS -->|"2: Ausnahme prüfen"| Bypass["BypassManager (IP/MAC)"]
+        CoreDNS -->|"3: Domain-Filter"| Filter["FilterEngine (Allowlist vor Blocklist)"]
+        CoreDNS -->|"4: TTL-Cache"| Cache["Moka In-Memory Cache (10.000 Einträge)"]
+        CoreDNS -->|"5: Failover-Forwarder"| Upstream["UpstreamResolver (DoH / DoQ / UDP)"]
+        CoreDNS -->|"6: Broadcast-Event"| LogChan["Asynchroner Batch-Logger"]
 
         LogChan -->|WAL Batch-Insert| DB["SQLite WAL-Datenbank (crates/api)"]
         WebAPI["Axum REST & WebSocket API"] -->|Auth, Stats, Config| DB
@@ -44,7 +44,7 @@ flowchart TD
         Maint["Background-Maintenance (12h Sync / 24h Prune)"] -->|Auto-Reload & Cleanup| DB
     end
 
-    subgraph Eingebettetes Frontend (rust-embed)
+    subgraph Frontend["Eingebettetes Frontend (rust-embed)"]
         Portal["Nutzer-Portal (/)"] -->|REST| WebAPI
         Admin["Admin-Panel (/admin)"] -->|REST + /api/ws| WebAPI
     end
@@ -156,7 +156,7 @@ sudo install -m 0755 hushdns /usr/local/bin/hushdns
 # 2. Dedizierten System-User anlegen
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin hushdns
 
-# 3. Optional: Umgebungsvariablen hinterlegen (z. B. initiales Admin-Passwort oder Upstreams)
+# 3. Optional: Umgebungsvariablen hinterlegen (z. B. initiales Admin-Passwort, Upstreams oder Ports)
 sudo tee /etc/default/hushdns >/dev/null <<'EOF'
 DNS_UPSTREAMS=https://doh.dns.sb/dns-query,udp://185.222.222.222:53
 # DNS_ADMIN_PASSWORD=dein-passwort

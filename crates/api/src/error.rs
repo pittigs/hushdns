@@ -5,7 +5,7 @@
 //! and answered with a bare 500, so details never leak to clients. Expected
 //! client errors (`400`, `401`, `403`, ...) are plain status codes.
 
-use axum::http::StatusCode;
+use axum::http::{header::RETRY_AFTER, StatusCode};
 use axum::response::{IntoResponse, Response};
 use tracing::error;
 
@@ -13,6 +13,8 @@ use tracing::error;
 pub enum AppError {
     /// An expected, client-facing status (bad input, unauthorized, ...).
     Status(StatusCode),
+    /// 429 with a `Retry-After` header: the same request works after this time.
+    RetryAfter(std::time::Duration),
     /// Unexpected failure; logged and mapped to 500.
     Internal(anyhow::Error),
 }
@@ -23,6 +25,7 @@ impl AppError {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Status(code) => *code,
+            Self::RetryAfter(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -32,6 +35,12 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         match self {
             Self::Status(code) => code.into_response(),
+            Self::RetryAfter(wait) => {
+                // Rounded up, so the client never comes back too early.
+                let seconds = wait.as_secs() + 1;
+                let headers = [(RETRY_AFTER, seconds.to_string())];
+                (StatusCode::TOO_MANY_REQUESTS, headers).into_response()
+            }
             Self::Internal(err) => {
                 error!("internal error: {err:#}");
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
