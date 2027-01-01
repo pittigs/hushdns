@@ -1149,6 +1149,7 @@ async fn admin_create_bypass(
         Some(raw) => Some(
             raw.parse::<IpAddr>()
                 .map_err(|_| StatusCode::BAD_REQUEST)?
+                .to_canonical()
                 .to_string(),
         ),
     };

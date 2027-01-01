@@ -3,11 +3,11 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use quinn::{ClientConfig as QuinnClientConfig, Connection, Endpoint};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
-use rustls::pki_types::ServerName;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 use url::Url;
@@ -59,6 +59,8 @@ impl UpstreamProtocol {
             let parsed = Url::parse(&normalized).context("Invalid DoQ URL")?;
             let host = parsed
                 .host_str()
+                // Brackets belong to the URL syntax, not to the address
+                .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
                 .filter(|h| !h.is_empty())
                 .ok_or_else(|| anyhow!("Missing host in DoQ URL"))?
                 .to_string();
@@ -86,8 +88,54 @@ impl UpstreamProtocol {
     pub fn display_name(&self) -> String {
         match self {
             Self::DoH { url } => url.clone(),
+            Self::DoQ { host, port } if host.contains(':') => format!("quic://[{host}]:{port}"),
             Self::DoQ { host, port } => format!("quic://{host}:{port}"),
             Self::Udp { addr } => format!("udp://{addr}"),
+        }
+    }
+}
+
+/// After this many failures in a row an upstream is skipped for
+/// [`DOWN_PERIOD`], as long as another one is available.
+const FAILURES_UNTIL_DOWN: u32 = 2;
+const DOWN_PERIOD: Duration = Duration::from_secs(30);
+/// Limit for one query over all upstreams. Clients give up about then, too.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Health(parking_lot::Mutex<HealthState>);
+
+#[derive(Default)]
+struct HealthState {
+    failures: u32,
+    down_until: Option<Instant>,
+}
+
+impl Health {
+    /// Whether to use this upstream now. When the down period is over, one
+    /// caller gets `true` to probe it; the others wait for its result.
+    fn is_available(&self) -> bool {
+        let mut state = self.0.lock();
+        let now = Instant::now();
+        match state.down_until {
+            None => true,
+            Some(until) if now < until => false,
+            Some(_) => {
+                state.down_until = Some(now + DOWN_PERIOD);
+                true
+            }
+        }
+    }
+
+    fn record(&self, ok: bool) {
+        let mut state = self.0.lock();
+        if ok {
+            *state = HealthState::default();
+        } else {
+            state.failures = state.failures.saturating_add(1);
+            if state.failures >= FAILURES_UNTIL_DOWN {
+                state.down_until = Some(Instant::now() + DOWN_PERIOD);
+            }
         }
     }
 }
@@ -95,16 +143,92 @@ impl UpstreamProtocol {
 struct DoqSession {
     host: String,
     port: u16,
-    connection: Mutex<Option<Connection>>,
+    state: Mutex<DoqState>,
+}
+
+#[derive(Default)]
+struct DoqState {
+    connection: Option<Connection>,
+    last_failure: Option<(Instant, String)>,
+}
+
+impl DoqSession {
+    /// The open connection, or a new one. Callers that arrive during an
+    /// attempt share its result instead of starting their own afterwards.
+    async fn connection(&self, endpoints: &DoqEndpoints, limit: Duration) -> Result<Connection> {
+        let asked_at = Instant::now();
+        let mut state = self.state.lock().await;
+        if let Some(conn) = &state.connection {
+            if conn.close_reason().is_none() {
+                return Ok(conn.clone());
+            }
+        }
+        if let Some((failed_at, reason)) = &state.last_failure {
+            if *failed_at >= asked_at {
+                return Err(anyhow!("{reason}"));
+            }
+        }
+        let attempt = tokio::time::timeout(limit, self.connect(endpoints)).await;
+        match attempt.unwrap_or_else(|_| Err(anyhow!("DoQ connect timeout"))) {
+            Ok(conn) => {
+                state.connection = Some(conn.clone());
+                Ok(conn)
+            }
+            Err(e) => {
+                state.last_failure = Some((Instant::now(), format!("{e:#}")));
+                Err(e)
+            }
+        }
+    }
+
+    async fn connect(&self, endpoints: &DoqEndpoints) -> Result<Connection> {
+        let addrs = lookup_host(&self.host, self.port).await?;
+        let addr = addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.first())
+            .copied()
+            .ok_or_else(|| anyhow!("No IP addresses resolved for DoQ host {}", self.host))?;
+        debug!("Establishing new DoQ connection to {} ({addr})", self.host);
+        endpoints
+            .for_addr(addr)?
+            .connect(addr, &self.host)?
+            .await
+            .context("DoQ handshake failed")
+    }
+}
+
+/// QUIC client sockets; an IPv4 socket cannot reach IPv6 servers.
+struct DoqEndpoints {
+    v4: Option<Endpoint>,
+    v6: Option<Endpoint>,
+}
+
+impl DoqEndpoints {
+    fn for_addr(&self, addr: SocketAddr) -> Result<&Endpoint> {
+        let (endpoint, family) = if addr.is_ipv4() {
+            (&self.v4, "IPv4")
+        } else {
+            (&self.v6, "IPv6")
+        };
+        endpoint
+            .as_ref()
+            .ok_or_else(|| anyhow!("No {family} socket for DoQ"))
+    }
 }
 
 pub struct UpstreamResolver {
     upstreams: Vec<UpstreamProtocol>,
+    /// Same order as `upstreams`.
+    health: Vec<Health>,
     http_client: reqwest::Client,
-    quic_endpoint: Option<Endpoint>,
+    doq_endpoints: Option<Arc<DoqEndpoints>>,
     doq_sessions: Vec<Arc<DoqSession>>,
     udp_timeout: Duration,
+    doq_timeout: Duration,
 }
+
+const DEFAULT_DOQ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long to wait for a plain-UDP upstream before failing over.
 pub const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -135,8 +259,8 @@ impl UpstreamResolver {
             .iter()
             .any(|u| matches!(u, UpstreamProtocol::DoQ { .. }));
 
-        let quic_endpoint = if has_doq {
-            Some(build_doq_endpoint()?)
+        let doq_endpoints = if has_doq {
+            Some(Arc::new(build_doq_endpoints()?))
         } else {
             None
         };
@@ -147,19 +271,48 @@ impl UpstreamResolver {
                 UpstreamProtocol::DoQ { host, port } => Some(Arc::new(DoqSession {
                     host: host.clone(),
                     port: *port,
-                    connection: Mutex::new(None),
+                    state: Mutex::default(),
                 })),
                 _ => None,
             })
             .collect();
 
         Ok(Self {
+            health: upstreams.iter().map(|_| Health::default()).collect(),
             upstreams,
             http_client,
-            quic_endpoint,
+            doq_endpoints,
             doq_sessions,
             udp_timeout: DEFAULT_UDP_TIMEOUT,
+            doq_timeout: DEFAULT_DOQ_TIMEOUT,
         })
+    }
+
+    #[cfg(test)]
+    fn with_doq_timeout(mut self, timeout: Duration) -> Self {
+        self.doq_timeout = timeout;
+        self
+    }
+
+    /// Whether every upstream is a server in the local network (a router, for
+    /// example), which may know local names that public servers do not.
+    pub fn is_lan_only(&self) -> bool {
+        self.upstreams.iter().all(|u| match u {
+            UpstreamProtocol::Udp { addr } => match addr.ip().to_canonical() {
+                IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+                IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+            },
+            _ => false,
+        })
+    }
+
+    /// Indices of the upstreams in the order to try them: as configured, but
+    /// with those that recently failed at the end.
+    fn order(&self) -> Vec<usize> {
+        let (mut order, down): (Vec<_>, Vec<_>) =
+            (0..self.upstreams.len()).partition(|i| self.health[*i].is_available());
+        order.extend(down);
+        order
     }
 
     /// Override how long a plain-UDP upstream may take before it counts as
@@ -178,12 +331,19 @@ impl UpstreamResolver {
     /// "Succeeds" means a DNS reply arrived: any response code (NXDOMAIN,
     /// SERVFAIL, ...) is passed through as-is and stops the failover. Only
     /// transport failures (timeout, connection/HTTP error) move on to the next
-    /// upstream.
+    /// upstream. Upstreams that keep failing are tried last for a while.
     pub async fn resolve(&self, query_packet: &[u8]) -> Result<(Vec<u8>, String)> {
+        tokio::time::timeout(RESOLVE_TIMEOUT, self.resolve_in_order(query_packet))
+            .await
+            .context("No upstream answered in time")?
+    }
+
+    async fn resolve_in_order(&self, query_packet: &[u8]) -> Result<(Vec<u8>, String)> {
         let mut last_err = anyhow!("No upstreams configured");
 
-        for upstream in &self.upstreams {
-            match self.query_one(upstream, query_packet).await {
+        for i in self.order() {
+            let upstream = &self.upstreams[i];
+            match self.query_one(i, query_packet).await {
                 Ok(response) => return Ok((response, upstream.display_name())),
                 Err(err) => {
                     warn!("Upstream {} failed: {}", upstream.display_name(), err);
@@ -204,22 +364,32 @@ impl UpstreamResolver {
     ///
     /// Trades upstream load (2x queries per cache miss) for tail latency.
     pub async fn resolve_racing(&self, query_packet: &[u8]) -> Result<(Vec<u8>, String)> {
-        let [first, second, rest @ ..] = self.upstreams.as_slice() else {
-            return self.resolve(query_packet).await;
+        tokio::time::timeout(RESOLVE_TIMEOUT, self.race(query_packet))
+            .await
+            .context("No upstream answered in time")?
+    }
+
+    async fn race(&self, query_packet: &[u8]) -> Result<(Vec<u8>, String)> {
+        let order = self.order();
+        let [first, second, ref rest @ ..] = order[..] else {
+            return self.resolve_in_order(query_packet).await;
         };
 
         let mut fallback: Option<(Vec<u8>, String)> = None;
         let mut last_err = anyhow!("No upstreams configured");
-        let mut consider = |res: Result<Vec<u8>>, upstream: &UpstreamProtocol| match res {
-            Ok(resp) if is_valid_reply(&resp) => Some((resp, upstream.display_name())),
-            Ok(resp) => {
-                fallback.get_or_insert((resp, upstream.display_name()));
-                None
-            }
-            Err(err) => {
-                warn!("Upstream {} failed: {}", upstream.display_name(), err);
-                last_err = err;
-                None
+        let mut consider = |res: Result<Vec<u8>>, i: usize| {
+            let upstream = &self.upstreams[i];
+            match res {
+                Ok(resp) if is_valid_reply(&resp) => Some((resp, upstream.display_name())),
+                Ok(resp) => {
+                    fallback.get_or_insert((resp, upstream.display_name()));
+                    None
+                }
+                Err(err) => {
+                    warn!("Upstream {} failed: {}", upstream.display_name(), err);
+                    last_err = err;
+                    None
+                }
             }
         };
 
@@ -239,9 +409,9 @@ impl UpstreamResolver {
             }
         }
 
-        for upstream in rest {
-            let res = self.query_one(upstream, query_packet).await;
-            if let Some(answer) = consider(res, upstream) {
+        for &i in rest {
+            let res = self.query_one(i, query_packet).await;
+            if let Some(answer) = consider(res, i) {
                 return Ok(answer);
             }
         }
@@ -249,12 +419,16 @@ impl UpstreamResolver {
         fallback.ok_or(last_err)
     }
 
-    async fn query_one(&self, upstream: &UpstreamProtocol, query_packet: &[u8]) -> Result<Vec<u8>> {
-        match upstream {
+    async fn query_one(&self, index: usize, query_packet: &[u8]) -> Result<Vec<u8>> {
+        let result = match &self.upstreams[index] {
             UpstreamProtocol::DoH { url } => self.query_doh(url, query_packet).await,
             UpstreamProtocol::DoQ { host, port } => self.query_doq(host, *port, query_packet).await,
-            UpstreamProtocol::Udp { addr } => self.query_udp(*addr, query_packet).await,
-        }
+            UpstreamProtocol::Udp { addr } => {
+                query_plain(*addr, query_packet, self.udp_timeout).await
+            }
+        };
+        self.health[index].record(result.is_ok());
+        result
     }
 
     async fn query_doh(&self, url: &str, query_packet: &[u8]) -> Result<Vec<u8>> {
@@ -299,50 +473,23 @@ impl UpstreamResolver {
     }
 
     async fn query_doq(&self, host: &str, port: u16, query_packet: &[u8]) -> Result<Vec<u8>> {
-        let endpoint = self
-            .quic_endpoint
-            .as_ref()
+        let endpoints = self
+            .doq_endpoints
+            .clone()
             .ok_or_else(|| anyhow!("QUIC endpoint not initialized"))?;
-
         let session = self
             .doq_sessions
             .iter()
             .find(|s| s.host == host && s.port == port)
+            .cloned()
             .ok_or_else(|| anyhow!("DoQ session not found for {host}:{port}"))?;
 
-        // Grab or establish a QUIC connection
-        let conn = {
-            let mut guard = session.connection.lock().await;
-            let needs_connect = match guard.as_ref() {
-                Some(c) => c.close_reason().is_some(),
-                None => true,
-            };
-
-            if needs_connect {
-                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-                    .await
-                    .context("Failed to resolve DoQ host")?
-                    .collect();
-                let addr = addrs
-                    .iter()
-                    .find(|a| a.is_ipv4())
-                    .or_else(|| addrs.first())
-                    .copied()
-                    .ok_or_else(|| anyhow!("No IP addresses resolved for DoQ host {host}"))?;
-
-                debug!("Establishing new DoQ connection to {} ({})", host, addr);
-                let new_conn =
-                    tokio::time::timeout(Duration::from_secs(5), endpoint.connect(addr, host)?)
-                        .await
-                        .context("DoQ connect timeout")?
-                        .context("DoQ handshake failed")?;
-
-                *guard = Some(new_conn.clone());
-                new_conn
-            } else {
-                guard.as_ref().unwrap().clone()
-            }
-        };
+        // In its own task: when this query is cancelled (it lost a race), the
+        // handshake still completes for the next one.
+        let limit = self.doq_timeout;
+        let conn = tokio::spawn(async move { session.connection(&endpoints, limit).await })
+            .await
+            .context("DoQ connect task failed")??;
 
         // RFC 9250 Section 4.2.1: Message ID SHOULD be set to 0 over DoQ
         let orig_id = if query_packet.len() >= 2 {
@@ -393,43 +540,165 @@ impl UpstreamResolver {
 
         Ok(resp_buf)
     }
+}
 
-    async fn query_udp(&self, addr: SocketAddr, query_packet: &[u8]) -> Result<Vec<u8>> {
-        let question = sent_question(query_packet)?;
-        let client_id = [query_packet[0], query_packet[1]];
-        // Never forward the client-chosen transaction ID: a fresh random ID per
-        // attempt (plus the random source port) is what makes off-path reply
-        // spoofing hard. The reply is rewritten back to the client's ID.
-        let sent_id = random_id();
-        let mut payload = query_packet.to_vec();
-        payload[..2].copy_from_slice(&sent_id.to_be_bytes());
+/// Ask a plain DNS server over UDP, and over TCP if the reply was cut off.
+async fn query_plain(addr: SocketAddr, query_packet: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+    let question = sent_question(query_packet)?;
+    let client_id = [query_packet[0], query_packet[1]];
+    // Never forward the client-chosen transaction ID: a fresh random ID per
+    // attempt (plus the random source port) is what makes off-path reply
+    // spoofing hard. The reply is rewritten back to the client's ID.
+    let sent_id = random_id();
+    let mut payload = query_packet.to_vec();
+    payload[..2].copy_from_slice(&sent_id.to_be_bytes());
 
-        let bind_addr = if addr.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        };
-        let socket = UdpSocket::bind(bind_addr).await?;
-        // connect() makes the kernel drop datagrams from any other source address.
-        socket.connect(addr).await?;
-        socket.send(&payload).await?;
-
-        let mut buf = vec![0u8; 4096];
-        let deadline = tokio::time::Instant::now() + self.udp_timeout;
-        loop {
-            let len = tokio::time::timeout_at(deadline, socket.recv(&mut buf))
-                .await
-                .context("UDP upstream timeout")??;
-            // Ignore anything that is not a response to exactly this query
-            // (late answers to an earlier query or spoofing attempts) and keep
-            // waiting until the deadline.
-            if reply_matches(&buf[..len], Some(sent_id), &question) {
-                buf.truncate(len);
-                buf[..2].copy_from_slice(&client_id);
-                return Ok(buf);
-            }
-            debug!("Ignoring non-matching UDP reply from {}", addr);
+    let udp = exchange_udp(addr, &payload, sent_id, &question);
+    let mut reply = tokio::time::timeout(timeout, udp)
+        .await
+        .context("UDP upstream timeout")??;
+    let truncated = reply[2] & 0x02 != 0;
+    if truncated {
+        let tcp = exchange_tcp(addr, &payload, sent_id, &question);
+        match tokio::time::timeout(timeout, tcp).await {
+            Ok(Ok(full)) => reply = full,
+            // The short reply still tells the client that there is more.
+            Ok(Err(e)) => debug!("TCP retry at {addr} failed: {e:#}"),
+            Err(_) => debug!("TCP retry at {addr} timed out"),
         }
+    }
+    reply[..2].copy_from_slice(&client_id);
+    Ok(reply)
+}
+
+async fn exchange_udp(
+    addr: SocketAddr,
+    payload: &[u8],
+    sent_id: u16,
+    question: &Query,
+) -> Result<Vec<u8>> {
+    let bind_addr = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = UdpSocket::bind(bind_addr).await?;
+    // connect() makes the kernel drop datagrams from any other source address.
+    socket.connect(addr).await?;
+    socket.send(payload).await?;
+
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let len = socket.recv(&mut buf).await?;
+        // Ignore anything that is not a response to exactly this query (late
+        // answers to an earlier query or spoofing attempts) and keep waiting.
+        if reply_matches(&buf[..len], Some(sent_id), question) {
+            buf.truncate(len);
+            return Ok(buf);
+        }
+        debug!("Ignoring non-matching UDP reply from {}", addr);
+    }
+}
+
+async fn exchange_tcp(
+    addr: SocketAddr,
+    payload: &[u8],
+    sent_id: u16,
+    question: &Query,
+) -> Result<Vec<u8>> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let mut framed = (payload.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(payload);
+    stream.write_all(&framed).await?;
+
+    let mut reply = vec![0u8; usize::from(stream.read_u16().await?)];
+    stream.read_exact(&mut reply).await?;
+    if !reply_matches(&reply, Some(sent_id), question) {
+        return Err(anyhow!("TCP reply does not match the query"));
+    }
+    Ok(reply)
+}
+
+// --- Finding the addresses of DoH/DoQ servers ---
+
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+static BOOTSTRAP_SERVERS: OnceLock<Vec<SocketAddr>> = OnceLock::new();
+
+/// Set the plain DNS servers that resolve the host names of DoH and DoQ
+/// upstreams. Asking them directly avoids a loop when this server is also the
+/// system's resolver. Call once at startup; the default is DNS.SB. With an
+/// empty list, only the system's resolver is used.
+pub fn set_bootstrap_servers(servers: &[IpAddr]) {
+    let servers = servers.iter().map(|ip| SocketAddr::new(*ip, 53)).collect();
+    if BOOTSTRAP_SERVERS.set(servers).is_err() {
+        warn!("Bootstrap DNS servers are already set");
+    }
+}
+
+fn bootstrap_servers() -> &'static [SocketAddr] {
+    BOOTSTRAP_SERVERS.get_or_init(|| {
+        [DNS_SB_IPV4_1, DNS_SB_IPV4_2]
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), 53))
+            .to_vec()
+    })
+}
+
+async fn lookup_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    // Names without a dot only exist on this machine or network.
+    if host.contains('.') {
+        for server in bootstrap_servers() {
+            match bootstrap_lookup(*server, host).await {
+                Ok(ips) if !ips.is_empty() => {
+                    return Ok(ips
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect());
+                }
+                Ok(_) => break, // does not exist publicly
+                Err(e) => debug!("Bootstrap lookup of {host} at {server} failed: {e:#}"),
+            }
+        }
+    }
+    Ok(tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("Failed to resolve upstream host {host}"))?
+        .collect())
+}
+
+/// IPv4 addresses of `host`, or its IPv6 addresses if there are none.
+async fn bootstrap_lookup(server: SocketAddr, host: &str) -> Result<Vec<IpAddr>> {
+    let name = Name::from_ascii(format!("{}.", host.trim_end_matches('.')))?;
+    for qtype in [RecordType::A, RecordType::AAAA] {
+        let mut msg = Message::query();
+        msg.metadata.recursion_desired = true;
+        msg.add_query(Query::query(name.clone(), qtype));
+        let reply = query_plain(server, &msg.to_vec()?, BOOTSTRAP_TIMEOUT).await?;
+        let reply = Message::from_vec(&reply)?;
+        let ips: Vec<IpAddr> = reply
+            .answers
+            .iter()
+            .filter_map(|r| r.data.ip_addr())
+            .collect();
+        if !ips.is_empty() {
+            return Ok(ips);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Lets the DoH client use [`lookup_host`].
+struct DohResolver;
+
+impl reqwest::dns::Resolve for DohResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addrs = lookup_host(name.as_str(), 0).await?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -510,12 +779,13 @@ fn build_doh_client(dns_sb_addrs: &[SocketAddr]) -> Result<reqwest::Client> {
         .tcp_keepalive(Duration::from_secs(60))
         // DNS messages are tiny; don't let Nagle delay them.
         .tcp_nodelay(true)
+        .dns_resolver(Arc::new(DohResolver))
         .resolve_to_addrs("doh.dns.sb", dns_sb_addrs)
         .build()
         .context("Failed to build DoH HTTP client")
 }
 
-fn build_doq_endpoint() -> Result<Endpoint> {
+fn build_doq_endpoints() -> Result<DoqEndpoints> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -534,13 +804,20 @@ fn build_doq_endpoint() -> Result<Endpoint> {
 
     let client_config = QuinnClientConfig::new(Arc::new(quic_crypto));
 
-    let mut endpoint = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
-    endpoint.set_default_client_config(client_config);
-
-    // Reference ServerName to avoid unused import warnings if needed
-    let _ = ServerName::try_from("localhost");
-
-    Ok(endpoint)
+    let open = |ip: IpAddr| match Endpoint::client(SocketAddr::new(ip, 0)) {
+        Ok(mut endpoint) => {
+            endpoint.set_default_client_config(client_config.clone());
+            Some(endpoint)
+        }
+        Err(e) => {
+            debug!("No DoQ socket on {ip}: {e}");
+            None
+        }
+    };
+    Ok(DoqEndpoints {
+        v4: open(Ipv4Addr::UNSPECIFIED.into()),
+        v6: open(Ipv6Addr::UNSPECIFIED.into()),
+    })
 }
 
 /// Test a single upstream server by sending a real DNS `A` query for `example.com.`.
@@ -1129,5 +1406,117 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(name, only.url());
+    }
+
+    #[tokio::test]
+    async fn failing_upstream_is_skipped_until_a_probe_succeeds() {
+        let dead = FakeUpstream::start(Behavior::Silent).await;
+        let live = FakeUpstream::start(Behavior::answer([1, 1, 1, 1], 60)).await;
+        let r = resolver_for(&[&dead, &live]);
+        for id in 0..5 {
+            resolve_a(&r, id).await;
+        }
+        assert_eq!((dead.queries(), live.queries()), (2, 5));
+
+        // Down period over: exactly one query tries it again
+        dead.set_behavior(Behavior::answer([2, 2, 2, 2], 60));
+        r.health[0].0.lock().down_until = Some(Instant::now());
+        assert_eq!(r.order(), [0, 1]);
+        assert_eq!(r.order(), [1, 0], "others wait for the probe");
+        r.health[0].0.lock().down_until = Some(Instant::now());
+        for id in 0..3 {
+            resolve_a(&r, id).await;
+        }
+        assert_eq!((dead.queries(), live.queries()), (5, 5));
+    }
+
+    #[tokio::test]
+    async fn upstreams_that_are_all_down_are_still_tried() {
+        let a = FakeUpstream::start(Behavior::Silent).await;
+        let r = resolver_for(&[&a]);
+        for _ in 0..2 {
+            let packet = query_packet("x.example.", RecordType::A, 1);
+            assert!(r.resolve(&packet).await.is_err());
+        }
+        a.set_behavior(Behavior::answer([1, 1, 1, 1], 60));
+        assert_eq!(resolve_a(&r, 1).await.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn parallel_queries_share_one_attempt_at_a_dead_doq_server() {
+        // Receives the handshake but never answers
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("quic://{}", silent.local_addr().unwrap());
+        let limit = Duration::from_millis(400);
+        let r = UpstreamResolver::new(&[url])
+            .unwrap()
+            .with_doq_timeout(limit);
+        let packet = query_packet("x.example.", RecordType::A, 1);
+        let start = Instant::now();
+        let results = tokio::join!(
+            r.resolve(&packet),
+            r.resolve(&packet),
+            r.resolve(&packet),
+            r.resolve(&packet)
+        );
+        assert!(results.0.is_err() && results.1.is_err());
+        assert!(results.2.is_err() && results.3.is_err());
+        assert!(start.elapsed() < limit * 2, "{:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn doq_accepts_ipv6_addresses() {
+        let p = UpstreamProtocol::parse("quic://[2001:db8::1]:8853").unwrap();
+        assert!(matches!(&p, UpstreamProtocol::DoQ { host, port: 8853 } if host == "2001:db8::1"));
+        assert_eq!(p.display_name(), "quic://[2001:db8::1]:8853");
+        assert!(UpstreamProtocol::parse(&p.display_name()).is_ok());
+        assert_eq!(
+            lookup_host("2001:db8::1", 853).await.unwrap(),
+            ["[2001:db8::1]:853".parse().unwrap()]
+        );
+
+        // The handshake packets arrive at an IPv6 server
+        let Ok(server) = UdpSocket::bind("[::1]:0").await else {
+            return; // no IPv6 on this machine
+        };
+        let url = format!("quic://{}", server.local_addr().unwrap());
+        let r = UpstreamResolver::new(&[url])
+            .unwrap()
+            .with_doq_timeout(Duration::from_millis(300));
+        let packet = query_packet("x.example.", RecordType::A, 1);
+        let mut buf = [0u8; 2048];
+        let (_, received) = tokio::join!(
+            r.resolve(&packet),
+            tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+        );
+        assert!(received.unwrap().unwrap().0 >= 1200, "QUIC Initial");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_server_resolves_upstream_hosts() {
+        let up = FakeUpstream::start(Behavior::answer([9, 8, 7, 6], 60)).await;
+        let ips = bootstrap_lookup(up.addr, "dns.example").await.unwrap();
+        assert_eq!(ips, [IpAddr::from([9, 8, 7, 6])]);
+
+        up.set_behavior(Behavior::Rcode(ResponseCode::NXDomain));
+        let ips = bootstrap_lookup(up.addr, "gone.example").await.unwrap();
+        assert!(ips.is_empty());
+        assert_eq!(
+            up.received().last().unwrap().queries[0].query_type(),
+            RecordType::AAAA
+        );
+    }
+
+    #[test]
+    fn lan_only_upstreams() {
+        let lan_only = |urls: &[&str]| {
+            let urls: Vec<String> = urls.iter().map(|u| u.to_string()).collect();
+            UpstreamResolver::new(&urls).unwrap().is_lan_only()
+        };
+        assert!(lan_only(&["192.168.1.1"]));
+        assert!(lan_only(&["udp://10.0.0.1:53", "udp://[fd00::1]:53"]));
+        assert!(!lan_only(&["192.168.1.1", "1.1.1.1"]));
+        assert!(!lan_only(&["127.0.0.1:5353"]));
+        assert!(!lan_only(&[]));
     }
 }

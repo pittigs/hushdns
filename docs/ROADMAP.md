@@ -209,7 +209,7 @@ Reserved for the idea you mentioned. We'll scope it at the review after Phase 5,
 
 ## Follow-ups (not blocking v0.1.0)
 
-- **EDNS DO bit:** on a cache miss the client's own packet is forwarded; if a client sets DO, the reply including RRSIGs is cached for everyone. Harmless for normal clients, but strictly the DO bit should be part of the cache key or stripped on forward.
+- ✅ **EDNS DO bit:** part of the cache key since issue #26; upstream queries are built from the question, not copied from the client.
 - **Cached TTLs don't count down:** a cache hit returns the original TTL instead of the remaining one (pre-existing behaviour).
 - **SERVFAIL ends failover:** a SERVFAIL from the first upstream is returned instead of trying the next one (pinned by a test; change if wanted).
 - **`chrono` is flagged unmaintained** by RustSec (warning only, no vulnerability).

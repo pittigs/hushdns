@@ -9,7 +9,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 
 /// How the fake upstream reacts to a query.
@@ -170,6 +171,35 @@ impl Drop for FakeUpstream {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Answer TCP queries on `addr` (also the address of a [`FakeUpstream`]).
+pub(crate) async fn serve_tcp(addr: SocketAddr, build: fn(&Message) -> Vec<u8>) {
+    let listener = TcpListener::bind(addr).await.unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if let Some(req) = tcp_receive(&mut stream).await {
+                tcp_send(&mut stream, &build(&req)).await;
+            }
+        }
+    });
+}
+
+pub(crate) async fn tcp_send(stream: &mut TcpStream, packet: &[u8]) {
+    stream.write_u16(packet.len() as u16).await.unwrap();
+    stream.write_all(packet).await.unwrap();
+}
+
+/// The next message, or `None` when the connection is closed.
+pub(crate) async fn tcp_receive(stream: &mut TcpStream) -> Option<Message> {
+    let read = async {
+        let mut packet = vec![0u8; usize::from(stream.read_u16().await.ok()?)];
+        stream.read_exact(&mut packet).await.ok()?;
+        Message::from_vec(&packet).ok()
+    };
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("no TCP data")
 }
 
 fn spoofed(req: &Message, spoof: Spoof) -> Vec<u8> {

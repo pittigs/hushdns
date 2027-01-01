@@ -91,6 +91,16 @@ impl FilterEngine {
         blocked
     }
 
+    /// Whether an own allow rule covers `domain`.
+    pub fn is_allowed(&self, domain: &str) -> bool {
+        let Some(domain) = normalize_domain(domain) else {
+            return false;
+        };
+        let custom = self.custom.read();
+        let allowed = suffixes(&domain).any(|s| custom.allowed.contains(s));
+        allowed
+    }
+
     // --- The admin's own rules ---
 
     pub fn add_blocked(&self, domain: &str) {
