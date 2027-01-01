@@ -1,0 +1,128 @@
+namespace blocklist_lint
+
+fn rule(domain: str) -> Parsed { .Rule { domain: domain.clone() } }
+
+// The same inputs as the parser tests in crates/core/src/filter.rs.
+test "hosts format with comments and CRLF" {
+    let r = check(["# header comment\r\n0.0.0.0 ads.one.test   # inline comment\r\n127.0.0.1\tads.two.test\r\n0.0.0.0 localhost\r\n0.0.0.0 broadcasthost\r\n"])
+    assert r.rules.len() == 2
+    assert r.ignored == 2
+    assert r.findings.is_empty()
+}
+
+test "plain domains and wildcards" {
+    assert parse_line("plain.test") == rule("plain.test")
+    assert parse_line("*.wild.test") == rule("wild.test")
+    assert parse_line("  ADS.Example.COM.. ") == rule("ads.example.com")
+}
+
+test "adblock rules, comments and exceptions" {
+    assert parse_line("[Adblock Plus 2.0]") == .Blank
+    assert parse_line("! a comment") == .Blank
+    assert parse_line("") == .Blank
+    assert parse_line("||ads.adblock.test^") == rule("ads.adblock.test")
+    assert parse_line("||tracker.adblock.test^$$third-party") == rule("tracker.adblock.test")
+    assert parse_line("@@||allowed.adblock.test^") == .Ignored
+}
+
+test "invalid entries" {
+    for line in ["nodot", "/path/only.test", "bad*.test", "0.0.0.0", "||com^", "||"] {
+        assert parse_line(line) == .Invalid
+    }
+}
+
+test "names no query can carry are ineffective" {
+    let r = check(["||example.com$$third-party\nmünchen.test\na..b.test\nok_1-x.test\n"])
+    assert r.rules.len() == 4
+    assert r.findings.len() == 3
+    assert r.findings[0].problem == .Ineffective { domain: "example.com$$third-party" }
+    assert r.findings[2].line == 3
+}
+
+test "Unicode whitespace separates like in Rust" {
+    assert parse_line("0.0.0.0\u{a0}ads.test\u{3000}") == rule("ads.test")
+    assert parse_line("\u{a0}||ads.test\u{85}^") == rule("ads.test")
+    assert parse_line("plain.test\u{b}x") == rule("plain.test")
+}
+
+test "label length limit" {
+    let label = ""
+    for _ in 0..63 { label.push("a") }
+    assert can_match("$label.test")
+    assert !can_match("a$label.test")
+}
+
+test "duplicates across files and formats" {
+    let r = check(["||ads.test^\n", "# x\n0.0.0.0 ADS.test\n"])
+    assert r.unique == 1
+    assert r.findings.len() == 1
+    assert r.findings[0] == Finding { file: 1, line: 2, problem: .Duplicate { domain: "ads.test", first: 0 } }
+}
+
+test "covered by a parent that comes later" {
+    let r = check(["a.b.example.test\nexample.test\nnotexample.test\n"])
+    assert r.findings.len() == 1
+    assert r.findings[0] == Finding {
+        file: 0, line: 1,
+        problem: .Covered { domain: "a.b.example.test", parent: "example.test", by: 1 },
+    }
+}
+
+/// Domains over few labels, so that duplicates and parents are common.
+fn random_domains(mut t: std.Tape) -> Vec<str> {
+    let labels = ["a", "b", "ab", "test"]
+    let out: Vec<str> = []
+    for _ in 0..t.pick(12) {
+        let d = labels[t.pick(4)].clone()
+        for _ in 0..t.pick(3) + 1 { d.push("."); d.push(labels[t.pick(4)]) }
+        out.push(d)
+    }
+    out
+}
+
+fn is_blocked(query: str, rules: Vec<str>) -> bool {
+    for r in rules {
+        if query == r || query.ends_with(".$r") { return true }
+    }
+    false
+}
+
+test "reported lines can go without changing what is blocked" (seed: u64, mut t: std.Tape) {
+    let all = random_domains(mut t)
+    let report = check([std.text.join(all, "\n")])
+    let kept: Vec<str> = []
+    for i in 0..all.len() {
+        let reported = false
+        for f in report.findings { if f.line == i + 1 { reported = true } }
+        if !reported { kept.push(all[i].clone()) }
+    }
+    // Same coverage as before ...
+    for d in all { assert is_blocked(d, kept) }
+    // ... and nothing left over that another kept rule already covers.
+    for i in 0..kept.len() {
+        for j in 0..kept.len() {
+            if i != j { assert !(kept[i] == kept[j] || kept[i].ends_with(".${kept[j]}")) }
+        }
+    }
+}
+
+test "exit codes and output" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/clean.txt", "a.test\n")?
+        std.sys.write_text("/bad.txt", "a.test\nx.a.test\nnodot\n")?
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("/clean.txt")
+        assert main() == 0
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("/bad.txt")
+        assert main() == 1
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("/missing.txt")
+        assert main() == 2
+        std.sys.Env.Test.clear_args()
+        assert main() == 2
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("/bad.txt:2: abgedeckt: x.a.test (durch a.test in /bad.txt:1)\n")
+        assert out.contains("/bad.txt:3: ungültig: nodot\n")
+    }
+}

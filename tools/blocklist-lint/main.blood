@@ -1,0 +1,69 @@
+/// Command line: `blocklist-lint [--summary] DATEI...`
+namespace blocklist_lint
+
+/// Prüft Blocklisten so, wie hushdns sie liest.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "s", help: "Nur die Zusammenfassung ausgeben")
+    summary: bool,
+    @cli.Command(positional: true, help: "Blocklisten (Adblock-, Hosts- oder Plain-Format)")
+    files: Vec<str>,
+}
+
+pub fn render(report: Report, files: Vec<str>, summary: bool) -> str {
+    let out = ""
+    let invalid: u64 = 0
+    let ineffective: u64 = 0
+    let duplicate: u64 = 0
+    let covered: u64 = 0
+    for f in report.findings {
+        let text = match f.problem {
+            .Invalid { text } => { invalid += 1; "ungültig: $text" },
+            .Ineffective { domain } => { ineffective += 1; "wirkungslos: $domain" },
+            .Duplicate { domain, first } => {
+                duplicate += 1
+                "doppelt: $domain (zuerst in ${place(report.rules[first], files)})"
+            },
+            .Covered { domain, parent, by } => {
+                covered += 1
+                "abgedeckt: $domain (durch $parent in ${place(report.rules[by], files)})"
+            },
+        }
+        if !summary { out.push("${files[f.file]}:${f.line}: $text\n") }
+    }
+    out.push("${report.rules.len()} Regeln, ${report.unique} eindeutig, ${report.ignored} ignoriert; ")
+    out.push("$invalid ungültig, $ineffective wirkungslos, $duplicate doppelt, $covered abgedeckt\n")
+    out
+}
+
+fn place(rule: Rule, files: Vec<str>) -> str {
+    "${files[rule.file]}:${rule.line}"
+}
+
+/// Exit code 0: no findings, 1: findings, 2: bad usage or unreadable file.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = try { cli.parse<Args>(std.os.args())? } catch { u => return cli.report(u) }
+    if args.files.is_empty() {
+        std.sys.Stdio.eprintln("Keine Datei angegeben, siehe --help")
+        return 2
+    }
+    let texts: Vec<str> = []
+    for path in args.files {
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("$path: nicht lesbar")
+                return 2
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("$path: kein gültiges UTF-8 (Byte $at)")
+                return 2
+            },
+        }
+        texts.push(text)
+    }
+    let report = check(texts)
+    try { std.sys.Stdio.write_out(render(report, args.files, args.summary))? } catch {
+        std.sys.IoError { .. } => return 2,
+    }
+    if report.findings.is_empty() { 0 } else { 1 }
+}

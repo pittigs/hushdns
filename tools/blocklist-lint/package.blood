@@ -1,0 +1,6 @@
+Package {
+    name: "blocklist_lint"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    entry: "blocklist_lint.main"
+}
