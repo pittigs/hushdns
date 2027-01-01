@@ -7,14 +7,31 @@ import { describeApiError } from '../errors';
 import { ErrorBanner } from './admin/LoadState';
 import UpstreamSection from './settings/UpstreamSection';
 
+/** Unsaved upstream edits. Kept by the admin panel so they survive a tab change. */
+export interface UpstreamDraft {
+  /** Edited list, or null while it equals the saved one. */
+  upstreams: string[] | null;
+  /** Text in the "custom upstream" field. */
+  custom: string;
+}
+
+export const EMPTY_UPSTREAM_DRAFT: UpstreamDraft = { upstreams: null, custom: '' };
+
 interface SettingsTabProps {
+  upstreamDraft: UpstreamDraft;
+  setUpstreamDraft: React.Dispatch<React.SetStateAction<UpstreamDraft>>;
   onSaved: () => void | Promise<void>;
   onUnauthorized: () => void;
   showToast: ShowToast;
 }
 
-export default function SettingsTab({ onSaved, onUnauthorized, showToast }: SettingsTabProps) {
-  const [upstreams, setUpstreams] = useState<string[]>([]);
+export default function SettingsTab({
+  upstreamDraft,
+  setUpstreamDraft,
+  onSaved,
+  onUnauthorized,
+  showToast,
+}: SettingsTabProps) {
   const [savedUpstreams, setSavedUpstreams] = useState<string[]>([]);
   const [loadingUpstreams, setLoadingUpstreams] = useState(true);
   const [localRecords, setLocalRecords] = useState<LocalDnsRecord[]>([]);
@@ -27,7 +44,6 @@ export default function SettingsTab({ onSaved, onUnauthorized, showToast }: Sett
     setLoadError(null);
     try {
       const [upstreamRes, localRes] = await Promise.all([api.getUpstreams(), api.getLocalDns()]);
-      setUpstreams(upstreamRes.upstreams);
       setSavedUpstreams(upstreamRes.upstreams);
       setLocalRecords(localRes);
     } catch (err) {
@@ -46,6 +62,17 @@ export default function SettingsTab({ onSaved, onUnauthorized, showToast }: Sett
     void loadSettings();
   }, [loadSettings]);
 
+  const handleUpstreamsChange = (next: string[]) => {
+    const unchanged =
+      next.length === savedUpstreams.length && next.every((u, idx) => u === savedUpstreams[idx]);
+    setUpstreamDraft((prev) => ({ ...prev, upstreams: unchanged ? null : next }));
+  };
+
+  const handleUpstreamsSaved = (saved: string[]) => {
+    setSavedUpstreams(saved);
+    setUpstreamDraft((prev) => ({ ...prev, upstreams: null }));
+  };
+
   return (
     <div className="space-y-5">
       {loadError ? (
@@ -54,10 +81,12 @@ export default function SettingsTab({ onSaved, onUnauthorized, showToast }: Sett
         <>
           {/* Section 1: Upstream-DNS-Server */}
           <UpstreamSection
-            upstreams={upstreams}
-            setUpstreams={setUpstreams}
-            savedUpstreams={savedUpstreams}
-            setSavedUpstreams={setSavedUpstreams}
+            upstreams={upstreamDraft.upstreams ?? savedUpstreams}
+            onUpstreamsChange={handleUpstreamsChange}
+            hasUnsavedChanges={upstreamDraft.upstreams !== null}
+            onUpstreamsSaved={handleUpstreamsSaved}
+            customUpstream={upstreamDraft.custom}
+            onCustomUpstreamChange={(custom) => setUpstreamDraft((prev) => ({ ...prev, custom }))}
             loadingUpstreams={loadingUpstreams}
             onSaved={onSaved}
             onUnauthorized={onUnauthorized}

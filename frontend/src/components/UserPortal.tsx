@@ -15,7 +15,7 @@ import {
   panelHeader,
   warnBox,
 } from './ui';
-import { api, PublicMeResponse } from '../api';
+import { api, HttpError, PublicMeResponse } from '../api';
 import { describeApiError } from '../errors';
 
 interface UserPortalProps {
@@ -35,6 +35,23 @@ export function formatRemaining(expiresAt: string | null, nowMs: number): string
     return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function describeRequestError(err: unknown): string {
+  if (err instanceof HttpError && err.status === 429) {
+    // Only the hourly limit sends Retry-After; the cap on open requests does not.
+    if (err.retryAfter === null) {
+      return 'Es sind bereits 3 offene Anfragen für deine IP vorhanden.';
+    }
+    const minutes = Math.max(1, Math.ceil(err.retryAfter / 60));
+    return `Zu viele Anfragen in der letzten Stunde. Bitte in etwa ${minutes} ${
+      minutes === 1 ? 'Minute' : 'Minuten'
+    } erneut versuchen.`;
+  }
+  if (err instanceof HttpError && err.status === 400) {
+    return 'Ungültige Eingabe (z. B. MAC-Format aa:bb:cc:dd:ee:ff prüfen).';
+  }
+  return 'Anfrage konnte nicht gesendet werden.';
 }
 
 export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
@@ -95,14 +112,7 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
       await loadMe();
       showToast('Ausnahme-Anfrage an den Admin gesendet!');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('429')) {
-        setError('Es sind bereits 3 offene Anfragen für deine IP vorhanden.');
-      } else if (msg.includes('400')) {
-        setError('Ungültige Eingabe (z. B. MAC-Format aa:bb:cc:dd:ee:ff prüfen).');
-      } else {
-        setError('Anfrage konnte nicht gesendet werden.');
-      }
+      setError(describeRequestError(err));
     } finally {
       setSubmitting(false);
     }
@@ -156,6 +166,10 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
                 <span className="font-mono tabular-nums">
                   {formatRemaining(me.active_bypass.expires_at, nowMs)}
                 </span>
+              </StatusDot>
+            ) : !me || loadError ? (
+              <StatusDot tone="muted">
+                {loadError ? 'Status unbekannt' : 'Status wird ermittelt…'}
               </StatusDot>
             ) : (
               <StatusDot tone="ok">Schutz aktiv</StatusDot>
@@ -302,7 +316,11 @@ export default function UserPortal({ onOpenAdmin }: UserPortalProps) {
           <h2 id="portal-history-heading" className={`${h2} border-b border-line px-4 py-3`}>
             Meine Anfragen
           </h2>
-          {!me || me.recent_requests.length === 0 ? (
+          {!me ? (
+            <p className="px-4 py-4 text-sm text-muted">
+              {loadError ? 'Anfragen konnten nicht geladen werden.' : 'Anfragen werden geladen…'}
+            </p>
+          ) : me.recent_requests.length === 0 ? (
             <p className="px-4 py-4 text-sm text-muted">
               Noch keine Ausnahme-Anfragen von diesem Gerät gesendet.
             </p>

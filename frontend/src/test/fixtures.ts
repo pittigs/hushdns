@@ -9,7 +9,7 @@ import type {
   LocalDnsRecord,
   QueryRecord,
 } from '../api';
-import { installFetchRoutes, MockResponseInit } from './fetchMock';
+import { installFetchRoutes, MockResponseInit, MockRoute } from './fetchMock';
 
 export const stats: DashboardStats = {
   total_queries: 1234,
@@ -138,22 +138,27 @@ export const adminRoutes: Record<string, MockResponseInit> = {
   '/api/admin/local-dns': { body: localDns },
 };
 
-/** Records every WebSocket URL the app tries to open, without opening a socket. */
+/** Records every WebSocket the app tries to open; tests trigger its events by hand. */
 export class FakeWebSocket {
   static urls: string[] = [];
+  static instances: FakeWebSocket[] = [];
   onopen: (() => void) | null = null;
   onclose: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   constructor(url: string) {
     FakeWebSocket.urls.push(url);
+    FakeWebSocket.instances.push(this);
   }
   close() {}
+  /** Deliver a live query event. */
+  emit(ev: QueryRecord) {
+    this.onmessage?.({ data: JSON.stringify(ev) });
+  }
 }
 
-export function installAdminMocks(
-  overrides: Record<string, MockResponseInit | (() => MockResponseInit)> = {}
-) {
+export function installAdminMocks(overrides: Record<string, MockRoute> = {}) {
   FakeWebSocket.urls = [];
+  FakeWebSocket.instances = [];
   vi.stubGlobal('WebSocket', FakeWebSocket);
   return installFetchRoutes({ ...adminRoutes, ...overrides });
 }

@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
-import { api, KnownClient } from '../../api';
+import { api, HttpError, KnownClient } from '../../api';
+import {
+  INVALID_DURATION_MESSAGE,
+  isValidBypassDuration,
+  MAX_BYPASS_MINUTES,
+} from './bypassDuration';
 import type { AdminTabContext } from './types';
+import { useBusyKeys } from './useBusyKeys';
 import { btnPrimary, chip, h2, input, lead, panel } from '../ui';
 
 interface DirectBypassFormProps extends AdminTabContext {
@@ -21,11 +27,16 @@ export default function DirectBypassForm({
   const [bypassReason, setBypassReason] = useState('');
   const [bypassMode, setBypassMode] = useState<'preset' | 'custom' | 'permanent'>('preset');
   const [bypassDuration, setBypassDuration] = useState<number>(30);
+  const { isBusy, run } = useBusyKeys();
+  const submitting = isBusy('create');
 
-  const handleCreateDirectBypass = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const createBypass = async () => {
     if (!bypassIp.trim() && !bypassMac.trim()) {
       showToast('Bitte mindestens eine IP- oder MAC-Adresse angeben.', true);
+      return;
+    }
+    if (bypassMode !== 'permanent' && !isValidBypassDuration(bypassDuration)) {
+      showToast(INVALID_DURATION_MESSAGE, true);
       return;
     }
     try {
@@ -43,8 +54,19 @@ export default function DirectBypassForm({
       await onCreated();
       showToast('Client-Freigabe aktiviert');
     } catch (e) {
-      reportError(e, 'Ungültige IP- oder MAC-Adresse');
+      const invalid = e instanceof HttpError && e.status === 400;
+      reportError(
+        e,
+        invalid
+          ? 'Ungültige IP-Adresse, MAC-Adresse oder Dauer'
+          : 'Freigabe konnte nicht angelegt werden.'
+      );
     }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void run('create', createBypass);
   };
 
   return (
@@ -84,7 +106,7 @@ export default function DirectBypassForm({
           </div>
         )}
 
-        <form onSubmit={handleCreateDirectBypass} className="space-y-3">
+        <form onSubmit={handleSubmit} noValidate className="space-y-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <label htmlFor="bypass-ip" className="sr-only">
               IP-Adresse
@@ -157,7 +179,7 @@ export default function DirectBypassForm({
                   id="bypass-duration"
                   type="number"
                   min={1}
-                  max={525600}
+                  max={MAX_BYPASS_MINUTES}
                   value={bypassDuration}
                   onChange={(e) => {
                     setBypassMode('custom');
@@ -177,8 +199,8 @@ export default function DirectBypassForm({
               </button>
             </div>
 
-            <button type="submit" className={btnPrimary}>
-              Client freischalten
+            <button type="submit" disabled={submitting} className={btnPrimary}>
+              {submitting ? 'Wird freigeschaltet…' : 'Client freischalten'}
             </button>
           </div>
         </form>

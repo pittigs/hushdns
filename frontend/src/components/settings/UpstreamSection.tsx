@@ -22,9 +22,12 @@ import {
 
 interface UpstreamSectionProps {
   upstreams: string[];
-  setUpstreams: React.Dispatch<React.SetStateAction<string[]>>;
-  savedUpstreams: string[];
-  setSavedUpstreams: React.Dispatch<React.SetStateAction<string[]>>;
+  onUpstreamsChange: (upstreams: string[]) => void;
+  hasUnsavedChanges: boolean;
+  /** Called with the list the server stored. */
+  onUpstreamsSaved: (upstreams: string[]) => void;
+  customUpstream: string;
+  onCustomUpstreamChange: (value: string) => void;
   loadingUpstreams: boolean;
   onSaved: () => void | Promise<void>;
   onUnauthorized: () => void;
@@ -33,34 +36,29 @@ interface UpstreamSectionProps {
 
 export default function UpstreamSection({
   upstreams,
-  setUpstreams,
-  savedUpstreams,
-  setSavedUpstreams,
+  onUpstreamsChange,
+  hasUnsavedChanges,
+  onUpstreamsSaved,
+  customUpstream,
+  onCustomUpstreamChange,
   loadingUpstreams,
   onSaved,
   onUnauthorized,
   showToast,
 }: UpstreamSectionProps) {
   const [savingUpstreams, setSavingUpstreams] = useState(false);
-  const [customUpstream, setCustomUpstream] = useState('');
   const [upstreamError, setUpstreamError] = useState<string | null>(null);
   const [testingMap, setTestingMap] = useState<Record<string, boolean>>({});
   const [testResults, setTestResults] = useState<Record<string, UpstreamTestResult>>({});
-
-  const hasUnsavedChanges =
-    upstreams.length !== savedUpstreams.length ||
-    upstreams.some((u, idx) => u !== savedUpstreams[idx]);
 
   const handleMoveUpstream = (index: number, direction: -1 | 1) => {
     const target = index + direction;
     if (target < 0 || target >= upstreams.length) return;
     setUpstreamError(null);
-    setUpstreams((prev) => {
-      const next = [...prev];
-      const [moved] = next.splice(index, 1);
-      next.splice(target, 0, moved);
-      return next;
-    });
+    const next = [...upstreams];
+    const [moved] = next.splice(index, 1);
+    next.splice(target, 0, moved);
+    onUpstreamsChange(next);
   };
 
   const handleRemoveUpstream = (index: number) => {
@@ -69,7 +67,7 @@ export default function UpstreamSection({
       return;
     }
     setUpstreamError(null);
-    setUpstreams((prev) => prev.filter((_, idx) => idx !== index));
+    onUpstreamsChange(upstreams.filter((_, idx) => idx !== index));
   };
 
   const addUpstreamEntry = (rawUrl: string) => {
@@ -84,14 +82,14 @@ export default function UpstreamSection({
       return false;
     }
     setUpstreamError(null);
-    setUpstreams((prev) => [...prev, trimmed]);
+    onUpstreamsChange([...upstreams, trimmed]);
     return true;
   };
 
   const handleAddCustomUpstream = (e: React.FormEvent) => {
     e.preventDefault();
     if (addUpstreamEntry(customUpstream)) {
-      setCustomUpstream('');
+      onCustomUpstreamChange('');
     }
   };
 
@@ -129,8 +127,7 @@ export default function UpstreamSection({
     setSavingUpstreams(true);
     try {
       const res = await api.saveUpstreams(upstreams);
-      setUpstreams(res.upstreams);
-      setSavedUpstreams(res.upstreams);
+      onUpstreamsSaved(res.upstreams);
       await onSaved();
       showToast('Upstream-DNS-Server gespeichert & aktiviert');
     } catch (err) {
@@ -156,7 +153,8 @@ export default function UpstreamSection({
           <p className={lead}>
             Reihenfolge bestimmt die Priorität (#1 = Primär, weitere dienen als Fallback).
             Unterstützt <code className="font-mono text-ink">https://</code>,{' '}
-            <code className="font-mono text-ink">quic://</code> und{' '}
+            <code className="font-mono text-ink">quic://</code>,{' '}
+            <code className="font-mono text-ink">doq://</code> und{' '}
             <code className="font-mono text-ink">udp://</code>.
           </p>
         </div>
@@ -284,21 +282,25 @@ export default function UpstreamSection({
       )}
 
       <div className="space-y-4 border-t border-line px-4 py-4">
-        {/* Add custom upstream */}
+        {/* Add custom upstream (not before the saved list is known, it would be replaced) */}
         <form onSubmit={handleAddCustomUpstream} className="space-y-3">
           <div className="flex flex-col gap-2.5 sm:flex-row">
             <input
               type="text"
               value={customUpstream}
               onChange={(e) => {
-                setCustomUpstream(e.target.value);
+                onCustomUpstreamChange(e.target.value);
                 if (upstreamError) setUpstreamError(null);
               }}
-              placeholder="Benutzerdefinierter Upstream (https://…, quic://… oder udp://…)"
+              placeholder="Benutzerdefinierter Upstream (https://…, quic://…, doq://… oder udp://…)"
               aria-label="Benutzerdefinierter Upstream-Server"
               className={`${input} min-w-0 flex-1 font-mono placeholder:font-sans`}
             />
-            <button type="submit" className={`${btnSecondary} shrink-0`}>
+            <button
+              type="submit"
+              disabled={loadingUpstreams}
+              className={`${btnSecondary} shrink-0`}
+            >
               Hinzufügen
             </button>
           </div>
@@ -321,7 +323,7 @@ export default function UpstreamSection({
                   key={preset.url}
                   type="button"
                   onClick={() => addUpstreamEntry(preset.url)}
-                  disabled={alreadyAdded}
+                  disabled={alreadyAdded || loadingUpstreams}
                   title={preset.url}
                   className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-sm transition-colors ${
                     alreadyAdded

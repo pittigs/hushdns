@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import { api, CustomRule } from '../../api';
+import { api, CustomRule, HttpError } from '../../api';
 import type { AdminTabContext } from './types';
 import { btnIconDanger, btnPrimary, input, panel, table, tbody, td, th, thead } from '../ui';
 
@@ -23,7 +23,8 @@ export default function RulesTab({ rules, onChanged, showToast, reportError }: R
       await onChanged();
       showToast('Regel gespeichert');
     } catch (e) {
-      reportError(e, 'Ungültige Domain');
+      const invalid = e instanceof HttpError && e.status === 400;
+      reportError(e, invalid ? 'Ungültige Domain' : 'Regel konnte nicht gespeichert werden.');
     }
   };
 

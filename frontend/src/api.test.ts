@@ -33,6 +33,15 @@ describe('apiFetch error handling', () => {
     expect((err as HttpError).message).toBe('HTTP 500');
   });
 
+  it('exposes Retry-After in seconds, or null without the header', async () => {
+    const get = async (headers?: Record<string, string>) => {
+      vi.stubGlobal('fetch', async () => mockResponse({ status: 429, body: '', headers }));
+      return (await api.getRules().catch((e: unknown) => e)) as HttpError;
+    };
+    expect((await get({ 'Retry-After': '90' })).retryAfter).toBe(90);
+    expect((await get()).retryAfter).toBeNull();
+  });
+
   it('returns parsed JSON on success and sends same-origin credentials', async () => {
     const fn = stubFetch(200, { configured: true, authenticated: false });
     await expect(api.getAuthStatus()).resolves.toEqual({ configured: true, authenticated: false });

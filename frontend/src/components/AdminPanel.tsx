@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   api,
   BlocklistRecord,
@@ -11,7 +11,7 @@ import {
   UnauthorizedError,
 } from '../api';
 import { describeApiError } from '../errors';
-import SettingsTab from './SettingsTab';
+import SettingsTab, { EMPTY_UPSTREAM_DRAFT, UpstreamDraft } from './SettingsTab';
 import AdminHeader, { ADMIN_TABPANEL_ID, AdminTab } from './admin/AdminHeader';
 import BypassesTab from './admin/BypassesTab';
 import DashboardTab from './admin/DashboardTab';
@@ -20,7 +20,10 @@ import { TabState } from './admin/LoadState';
 import QueryLogTab from './admin/QueryLogTab';
 import RulesTab from './admin/RulesTab';
 import Toast from './admin/Toast';
+import { useBusyKeys } from './admin/useBusyKeys';
+import { useDataLoader } from './admin/useDataLoader';
 import { useLiveQueries } from './admin/useLiveQueries';
+import { useQueryLog } from './admin/useQueryLog';
 import { useToast } from './admin/useToast';
 
 interface AdminPanelProps {
@@ -28,21 +31,20 @@ interface AdminPanelProps {
   onUnauthorized: () => void;
 }
 
-type DataKey = 'stats' | 'queries' | 'rules' | 'lists' | 'bypasses';
+const LIVE_STATS_INTERVAL_MS = 2000;
 
 export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelProps) {
   const [tab, setTab] = useState<AdminTab>('dashboard');
   const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [queries, setQueries] = useState<QueryRecord[]>([]);
   const [rules, setRules] = useState<CustomRule[]>([]);
   const [lists, setLists] = useState<BlocklistRecord[]>([]);
   const [bypassRequests, setBypassRequests] = useState<BypassRequest[]>([]);
   const [activeBypasses, setActiveBypasses] = useState<ClientBypass[]>([]);
   const [knownClients, setKnownClients] = useState<KnownClient[]>([]);
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [loaded, setLoaded] = useState<Partial<Record<DataKey, boolean>>>({});
-  const [loadErrors, setLoadErrors] = useState<Partial<Record<DataKey, string>>>({});
+  // Lives here because the settings tab unmounts when another tab is opened.
+  const [upstreamDraft, setUpstreamDraft] = useState<UpstreamDraft>(EMPTY_UPSTREAM_DRAFT);
+  const { loaded, loadErrors, load, discardPending } = useDataLoader(onUnauthorized);
+  const { run } = useBusyKeys();
   const { toast, showToast } = useToast();
 
   const reportError = useCallback(
@@ -56,80 +58,57 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
     [onUnauthorized, showToast]
   );
 
-  /** Run a loader and record its loaded/error state for the tab UI. */
-  const track = useCallback(
-    async (key: DataKey, fallback: string, load: () => Promise<void>) => {
-      try {
-        await load();
-        setLoaded((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
-        setLoadErrors((prev) => {
-          if (!(key in prev)) return prev;
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        });
-      } catch (e) {
-        if (e instanceof UnauthorizedError) {
-          onUnauthorized();
-          return;
-        }
-        const message = describeApiError(e, fallback);
-        setLoadErrors((prev) => (prev[key] === message ? prev : { ...prev, [key]: message }));
-      }
-    },
-    [onUnauthorized]
-  );
-
   const loadStats = useCallback(
     () =>
-      track('stats', 'Statistiken konnten nicht geladen werden.', async () => {
-        setStats(await api.getStats());
+      load({
+        key: 'stats',
+        fallback: 'Statistiken konnten nicht geladen werden.',
+        fetch: api.getStats,
+        apply: setStats,
       }),
-    [track]
-  );
-
-  const loadQueries = useCallback(
-    () =>
-      track('queries', 'Query-Log konnte nicht geladen werden.', async () => {
-        setQueries(await api.getQueries(150, search, statusFilter));
-      }),
-    [track, search, statusFilter]
+    [load]
   );
 
   const loadRules = useCallback(
     () =>
-      track('rules', 'Regeln konnten nicht geladen werden.', async () => {
-        setRules(await api.getRules());
+      load({
+        key: 'rules',
+        fallback: 'Regeln konnten nicht geladen werden.',
+        fetch: api.getRules,
+        apply: setRules,
       }),
-    [track]
+    [load]
   );
 
   const loadLists = useCallback(
     () =>
-      track('lists', 'Blocklisten konnten nicht geladen werden.', async () => {
-        setLists(await api.getLists());
+      load({
+        key: 'lists',
+        fallback: 'Blocklisten konnten nicht geladen werden.',
+        fetch: api.getLists,
+        apply: setLists,
       }),
-    [track]
+    [load]
   );
 
   const loadBypassData = useCallback(
     () =>
-      track('bypasses', 'Freigaben konnten nicht geladen werden.', async () => {
-        const [reqs, active, clients] = await Promise.all([
-          api.getBypassRequests(),
-          api.getActiveBypasses(),
-          api.getKnownClients(),
-        ]);
-        setBypassRequests(reqs);
-        setActiveBypasses(active);
-        setKnownClients(clients);
+      load({
+        key: 'bypasses',
+        fallback: 'Freigaben konnten nicht geladen werden.',
+        fetch: () =>
+          Promise.all([api.getBypassRequests(), api.getActiveBypasses(), api.getKnownClients()]),
+        apply: ([reqs, active, clients]) => {
+          setBypassRequests(reqs);
+          setActiveBypasses(active);
+          setKnownClients(clients);
+        },
       }),
-    [track]
+    [load]
   );
 
   useEffect(() => {
     loadStats();
-    loadQueries();
     loadRules();
     loadLists();
     loadBypassData();
@@ -138,32 +117,48 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
       loadBypassData();
     }, 5000);
     return () => clearInterval(timer);
-  }, [loadStats, loadQueries, loadRules, loadLists, loadBypassData]);
+  }, [loadStats, loadRules, loadLists, loadBypassData]);
 
-  useEffect(() => {
-    loadQueries();
-  }, [search, statusFilter, loadQueries]);
+  const queryLog = useQueryLog(load);
+  const { addLive, reload: loadQueries } = queryLog;
 
+  // Live events refresh the stats at most once per LIVE_STATS_INTERVAL_MS.
+  const liveStatsTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (liveStatsTimer.current !== null) window.clearTimeout(liveStatsTimer.current);
+      liveStatsTimer.current = null;
+    },
+    []
+  );
   const handleLiveQuery = useCallback(
     (ev: QueryRecord) => {
-      setQueries((prev) => [ev, ...prev].slice(0, 200));
-      loadStats();
+      addLive(ev);
+      if (liveStatsTimer.current !== null) return;
+      liveStatsTimer.current = window.setTimeout(() => {
+        liveStatsTimer.current = null;
+        void loadStats();
+      }, LIVE_STATS_INTERVAL_MS);
     },
-    [loadStats]
+    [addLive, loadStats]
   );
-  const wsConnected = useLiveQueries(handleLiveQuery);
+  const wsConnected = useLiveQueries(handleLiveQuery, loadQueries);
 
-  const handleTogglePause = async () => {
-    if (!stats) return;
-    const next = !stats.blocking_paused;
-    try {
-      await api.setPause(next);
-      await loadStats();
-      showToast(next ? 'DNS-Blocking pausiert' : 'DNS-Blocking aktiviert');
-    } catch (e) {
-      reportError(e, 'Blocking-Status konnte nicht geändert werden.');
-    }
-  };
+  const handleTogglePause = () =>
+    run('pause', async () => {
+      if (!stats) return;
+      const next = !stats.blocking_paused;
+      try {
+        await api.setPause(next);
+        // Stats requested before the change would show the old state again.
+        discardPending('stats');
+        setStats((prev) => prev && { ...prev, blocking_paused: next });
+        await loadStats();
+        showToast(next ? 'DNS-Blocking pausiert' : 'DNS-Blocking aktiviert');
+      } catch (e) {
+        reportError(e, 'Blocking-Status konnte nicht geändert werden.');
+      }
+    });
 
   const handleLogout = async () => {
     try {
@@ -193,6 +188,7 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
         tab={tab}
         onTabChange={setTab}
         stats={stats}
+        statsFailed={Boolean(loadErrors.stats)}
         wsConnected={wsConnected}
         pendingCount={pendingCount}
         onOpenPortal={onOpenPortal}
@@ -244,11 +240,11 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
             onRetry={loadQueries}
           >
             <QueryLogTab
-              queries={queries}
-              search={search}
-              onSearchChange={setSearch}
-              statusFilter={statusFilter}
-              onStatusFilterChange={setStatusFilter}
+              queries={queryLog.rows}
+              search={queryLog.search}
+              onSearchChange={queryLog.setSearch}
+              statusFilter={queryLog.statusFilter}
+              onStatusFilterChange={queryLog.setStatusFilter}
               onRulesChanged={reloadRulesAndStats}
               {...ctx}
             />
@@ -278,7 +274,13 @@ export default function AdminPanel({ onOpenPortal, onUnauthorized }: AdminPanelP
         )}
 
         {tab === 'settings' && (
-          <SettingsTab onSaved={loadStats} onUnauthorized={onUnauthorized} showToast={showToast} />
+          <SettingsTab
+            upstreamDraft={upstreamDraft}
+            setUpstreamDraft={setUpstreamDraft}
+            onSaved={loadStats}
+            onUnauthorized={onUnauthorized}
+            showToast={showToast}
+          />
         )}
       </main>
 

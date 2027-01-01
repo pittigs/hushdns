@@ -1,8 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { api, BypassRequest, ClientBypass, HttpError, KnownClient } from '../../api';
 import { formatRemaining } from '../UserPortal';
+import {
+  INVALID_DURATION_MESSAGE,
+  isValidBypassDuration,
+  MAX_BYPASS_MINUTES,
+} from './bypassDuration';
 import DirectBypassForm from './DirectBypassForm';
 import type { AdminTabContext } from './types';
+import { useBusyKeys } from './useBusyKeys';
 import StatusDot from '../StatusDot';
 import {
   badge,
@@ -38,6 +44,7 @@ export default function BypassesTab({
   reportError,
 }: BypassesTabProps) {
   const [approveDurations, setApproveDurations] = useState<Record<number, number>>({});
+  const { isBusy, run } = useBusyKeys();
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -59,10 +66,19 @@ export default function BypassesTab({
 
   const handleApproveRequest = async (req: BypassRequest) => {
     const mins = approveDurations[req.id] ?? req.duration_minutes;
+    if (!isValidBypassDuration(mins)) {
+      showToast(INVALID_DURATION_MESSAGE, true);
+      return;
+    }
     try {
-      await api.approveBypassRequest(req.id, { duration_minutes: mins });
+      const bypass = await api.approveBypassRequest(req.id, { duration_minutes: mins });
       await onChanged();
-      showToast(`Anfrage #${req.id} für ${mins} Min genehmigt`);
+      // The server decides when it ends, so show its answer instead of the input.
+      showToast(
+        bypass.expires_at
+          ? `Anfrage #${req.id} genehmigt bis ${formatDateTime(bypass.expires_at)}`
+          : `Anfrage #${req.id} genehmigt`
+      );
     } catch (e) {
       if (await handleAlreadyDecided(e, req)) return;
       reportError(e, 'Anfrage konnte nicht genehmigt werden.');
@@ -150,7 +166,7 @@ export default function BypassesTab({
                         id={`approve-duration-${req.id}`}
                         type="number"
                         min={1}
-                        max={10080}
+                        max={MAX_BYPASS_MINUTES}
                         value={chosenDuration}
                         onChange={(e) =>
                           setApproveDurations((prev) => ({
@@ -164,7 +180,8 @@ export default function BypassesTab({
                     </div>
                     <button
                       type="button"
-                      onClick={() => handleApproveRequest(req)}
+                      onClick={() => void run(`decide-${req.id}`, () => handleApproveRequest(req))}
+                      disabled={isBusy(`decide-${req.id}`)}
                       aria-label={`Genehmigen: Anfrage #${req.id} von ${req.client_ip}`}
                       className={btnPrimarySm}
                     >
@@ -172,7 +189,8 @@ export default function BypassesTab({
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleRejectRequest(req)}
+                      onClick={() => void run(`decide-${req.id}`, () => handleRejectRequest(req))}
+                      disabled={isBusy(`decide-${req.id}`)}
                       aria-label={`Ablehnen: Anfrage #${req.id} von ${req.client_ip}`}
                       className={btnSecondarySm}
                     >
@@ -231,11 +249,15 @@ export default function BypassesTab({
                     </td>
                     <td className={`${td} whitespace-nowrap font-mono tabular-nums text-warn`}>
                       {formatRemaining(b.expires_at, nowMs)}
+                      {b.expires_at && (
+                        <div className="text-xs text-muted">bis {formatDateTime(b.expires_at)}</div>
+                      )}
                     </td>
                     <td className={`${td} text-right`}>
                       <button
                         type="button"
-                        onClick={() => handleRevokeBypass(b.id)}
+                        onClick={() => void run(`revoke-${b.id}`, () => handleRevokeBypass(b.id))}
+                        disabled={isBusy(`revoke-${b.id}`)}
                         aria-label={`Sofort widerrufen: Freigabe für ${b.client_ip || b.client_mac || b.id}`}
                         className={`${btnDangerSm} whitespace-nowrap`}
                       >
@@ -281,6 +303,10 @@ export default function BypassesTab({
       )}
     </div>
   );
+}
+
+function formatDateTime(iso: string): string {
+  return new Date(iso).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
 }
 
 /** Shown when the request's MAC was entered by the client instead of read from the ARP table. */

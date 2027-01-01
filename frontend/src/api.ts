@@ -8,11 +8,21 @@ export class UnauthorizedError extends Error {
 /** Non-2xx response that is not a 401; carries the HTTP status for callers. */
 export class HttpError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** Seconds from the `Retry-After` header; null if the server did not send one. */
+  readonly retryAfter: number | null;
+  constructor(status: number, message: string, retryAfter: number | null = null) {
     super(message);
     this.name = 'HttpError';
     this.status = status;
+    this.retryAfter = retryAfter;
   }
+}
+
+/** Null only without a header; an unreadable value still counts as "sent" (0 s). */
+function parseRetryAfter(header: string | null): number | null {
+  if (header === null) return null;
+  const seconds = Number(header);
+  return Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
 }
 
 export interface DomainCount {
@@ -80,6 +90,13 @@ export interface BlocklistRecord {
   enabled: boolean;
   rule_count: number;
   last_updated: string | null;
+}
+
+export interface ListActionResult {
+  ok: boolean;
+  message: string;
+  /** Names of lists whose download failed. Missing on older servers: treat as unknown. */
+  failed?: string[];
 }
 
 export interface AuthStatus {
@@ -158,7 +175,11 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new HttpError(res.status, text || `HTTP ${res.status}`);
+    throw new HttpError(
+      res.status,
+      text || `HTTP ${res.status}`,
+      parseRetryAfter(res.headers.get('Retry-After'))
+    );
   }
   return res.json() as Promise<T>;
 }
@@ -235,11 +256,16 @@ export const api = {
     }).then(() => undefined);
   },
 
-  getQueries(limit = 100, search = '', status = 'all'): Promise<QueryRecord[]> {
+  getQueries(
+    limit = 100,
+    search = '',
+    status = 'all',
+    signal?: AbortSignal
+  ): Promise<QueryRecord[]> {
     const params = new URLSearchParams({ limit: String(limit) });
     if (search) params.set('search', search);
     if (status && status !== 'all') params.set('status', status);
-    return apiFetch(`/api/queries?${params}`);
+    return apiFetch(`/api/queries?${params}`, { signal });
   },
 
   getRules(): Promise<CustomRule[]> {
@@ -264,12 +290,12 @@ export const api = {
     return apiFetch('/api/lists');
   },
 
-  addList(name: string, url: string): Promise<void> {
+  addList(name: string, url: string): Promise<ListActionResult> {
     return apiFetch('/api/lists', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, url }),
-    }).then(() => undefined);
+    });
   },
 
   toggleList(id: number, enabled: boolean): Promise<void> {
@@ -284,7 +310,7 @@ export const api = {
     return apiFetch(`/api/lists/${id}`, { method: 'DELETE' }).then(() => undefined);
   },
 
-  refreshLists(): Promise<{ message: string }> {
+  refreshLists(): Promise<ListActionResult> {
     return apiFetch('/api/lists/refresh', { method: 'POST' });
   },
 
