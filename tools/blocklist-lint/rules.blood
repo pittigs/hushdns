@@ -1,24 +1,24 @@
 /// Blocklist parsing and checks. `parse_line` must stay in step with
-/// `FilterEngine::load_hosts_str` in `crates/core/src/filter.rs`.
+/// `parse_list` in `crates/core/src/filter.rs`.
 namespace blocklist_lint
 
 @derive(Eq, Show)
 pub enum Parsed {
     /// Blank line, comment or list header.
     Blank,
-    /// `@@` rule or a hosts boilerplate name: hushdns skips it on purpose.
+    /// `@@` rule or hosts boilerplate: hushdns skips it on purpose.
     Ignored,
     /// hushdns drops the line although it looks like a rule.
     Invalid,
-    /// The normalised domain that hushdns loads.
-    Rule { domain: str },
+    /// The canonical domains that hushdns loads.
+    Rules { domains: Vec<str> },
+    /// `$badfilter`: removes this domain from the same list.
+    Cancel { domain: str },
 }
 
 @derive(Eq, Show)
 pub enum Problem {
     Invalid { text: str },
-    /// Loaded by hushdns, but no DNS name can ever match it.
-    Ineffective { domain: str },
     Duplicate { domain: str, first: u64 },
     Covered { domain: str, parent: str, by: u64 },
 }
@@ -32,7 +32,7 @@ pub struct Rule { file: u64, line: u64, domain: str }
 
 pub struct Report {
     findings: Vec<Finding>,
-    /// Every accepted line, duplicates included.
+    /// Every accepted rule, duplicates included.
     rules: Vec<Rule>,
     unique: u64,
     ignored: u64,
@@ -40,34 +40,112 @@ pub struct Report {
 
 /// Classify one line the way hushdns reads it.
 pub fn parse_line(raw: str) -> Parsed {
-    let end = raw.find("#") ?? raw.len()
-    let line = trim(raw[0..end])
+    let line = trim(strip_comment(raw))
     if line.is_empty() || line.starts_with("!") || line.starts_with("[") {
         return .Blank
     }
     if line.starts_with("@@") { return .Ignored }
-    if line.starts_with("||") {
-        let stop = line.find("^") ?? line.len()
-        return accept(line[2..stop])
-    }
+    if line.starts_with("||") { return parse_adblock(line[2..line.len()]) }
+
     let parts = std.text.split_whitespace(blank_spaces(line))
     let is_hosts = match parts[0] {
         "0.0.0.0" | "127.0.0.1" | "::" | "::1" => true,
         _ => false,
     }
-    if is_hosts && parts.len() == 1 { return .Invalid }
-    let candidate = if is_hosts { parts[1].clone() } else { parts[0].clone() }
-    let start: u64 = if candidate.starts_with("*.") { 2 } else { 0 }
-    let name = candidate[start..candidate.len()]
-    match normalize(name) {
-        "localhost" | "localhost.localdomain" | "local" | "broadcasthost" => .Ignored,
-        _ => accept(name),
+    let from: u64 = if is_hosts { 1 } else { 0 }
+    let to = if is_hosts { parts.len() } else { 1 }
+    let domains: Vec<str> = []
+    let boilerplate = false
+    for i in from..to {
+        let start: u64 = if parts[i].starts_with("*.") { 2 } else { 0 }
+        let name = normalize(parts[i][start..parts[i].len()]) ?? continue
+        match name {
+            "localhost" | "localhost.localdomain" | "local" | "broadcasthost" => { boilerplate = true },
+            _ => { if name.contains(".") && !is_ipv4(name) { domains.push(name) } },
+        }
     }
+    if !domains.is_empty() { return .Rules { domains } }
+    if boilerplate { .Ignored } else { .Invalid }
 }
 
-fn accept(name: str) -> Parsed {
-    let domain = normalize(name)
-    if is_valid_domain(domain) { .Rule { domain } } else { .Invalid }
+/// The part of an Adblock rule after `||`. Only rules for a whole domain count.
+fn parse_adblock(rule: str) -> Parsed {
+    let split = rule.find("$") ?? rule.len()
+    let cancel = false
+    if split < rule.len() {
+        let modifiers = rule[split + 1..rule.len()].clone()
+        for modifier in modifiers.split(",") {
+            match trim(modifier) {
+                "badfilter" => { cancel = true },
+                "important" | "all" | "document" | "doc" | "third-party" | "3p" => {},
+                _ => return .Invalid,
+            }
+        }
+    }
+    let end = if split > 0 && rule.byte(split - 1) == '^' { split - 1 } else { split }
+    let domain = normalize(rule[0..end]) ?? return .Invalid
+    if is_ipv4(domain) { return .Invalid }
+    if cancel { .Cancel { domain } } else { .Rules { domains: [domain] } }
+}
+
+/// `#` starts a comment only at the beginning of the line or after whitespace.
+fn strip_comment(line: str) -> str {
+    let blank = blank_spaces(line)
+    for i in 0..blank.len() {
+        if blank.byte(i) == '#' && (i == 0 || blank.byte(i - 1) == ' ') { return line[0..i].clone() }
+    }
+    line.clone()
+}
+
+/// Same canonical form as `normalize_domain` in `crates/core/src/domain.rs`:
+/// lowercase ASCII, Punycode, labels of 1 to 63 bytes from `a-z0-9-_`.
+fn normalize(raw: str) -> str fails { std.Malformed } {
+    let t = trim(raw)
+    let end = t.len()
+    while end > 0 && t.byte(end - 1) == '.' { end -= 1 }
+    let name = t[0..end].clone()
+    let ascii = true
+    for i in 0..name.len() { if name.byte(i) >= 128 { ascii = false } }
+    let domain = if ascii {
+        std.text.ascii_lower_str(name)
+    } else {
+        std.url.domain_to_ascii_with(name, std.url.IdnaOptions {
+            verify_dns_length: false, use_std3_ascii_rules: false, check_hyphens: false,
+        })?
+    }
+    if !is_valid(domain) { fail std.Malformed { at: 0 } }
+    domain
+}
+
+fn is_valid(domain: str) -> bool {
+    if domain.len() > 253 { return false }
+    let label: u64 = 0
+    for i in 0..domain.len() {
+        let b = domain.byte(i)
+        if b == '.' {
+            if label == 0 { return false }
+            label = 0
+        } else {
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+                || b == '-' || b == '_'
+            if !ok { return false }
+            label += 1
+            if label > 63 { return false }
+        }
+    }
+    label > 0
+}
+
+/// Dotted-quad address as Rust's `IpAddr` parses it: no leading zeros.
+fn is_ipv4(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.len() == 0 || p.len() > 3 || (p.len() > 1 && p.byte(0) == '0') { return false }
+        for i in 0..p.len() { if p.byte(i) < '0' || p.byte(i) > '9' { return false } }
+        if (std.num.parse_u64(p) ?? 256) > 255 { return false }
+    }
+    true
 }
 
 /// `s` with each whitespace character as spaces of the same byte length. Rust's `trim` and
@@ -95,38 +173,6 @@ fn trim(s: str) -> str {
     s[start..end].clone()
 }
 
-fn normalize(name: str) -> str {
-    let t = trim(name)
-    let end = t.len()
-    while end > 0 && t.byte(end - 1) == '.' { end -= 1 }
-    let lower = std.text.ascii_lower_str(t[0..end].clone())
-    lower
-}
-
-/// Same conditions as `is_valid_domain` in `filter.rs`.
-fn is_valid_domain(s: str) -> bool {
-    !s.is_empty() && s.len() <= 253 && s.contains(".") && !s.contains("/") && !s.contains("*")
-        && !s.starts_with(".") && !s.ends_with(".")
-}
-
-/// Whether a DNS query can carry this name: labels of 1 to 63 bytes from `a-z0-9-_`.
-pub fn can_match(domain: str) -> bool {
-    let label: u64 = 0
-    for i in 0..domain.len() {
-        let b = domain.byte(i)
-        if b == '.' {
-            if label == 0 { return false }
-            label = 0
-        } else {
-            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
-            if !ok { return false }
-            label += 1
-            if label > 63 { return false }
-        }
-    }
-    label > 0
-}
-
 /// Check several lists as one set, as hushdns loads them. Findings are in file and line order.
 pub fn check(texts: Vec<str>) -> Report {
     let rules: Vec<Rule> = []
@@ -134,16 +180,31 @@ pub fn check(texts: Vec<str>) -> Report {
     let first: Map<str, u64> = Map.new()
     let ignored: u64 = 0
     for file in 0..texts.len() {
+        // `$badfilter` applies to the whole list, also to lines before it.
+        let cancelled: Set<str> = Set.new()
+        let lines = texts[file].lines()
+        for raw in lines {
+            if raw.contains("badfilter") && parse_line(raw) is .Cancel(domain) {
+                let _ = cancelled.insert(domain.clone())
+            }
+        }
         let line: u64 = 0
-        for raw in texts[file].lines() {
+        for raw in lines {
             line += 1
-            match parse_line(raw) {
+            // Lists may start with a byte order mark.
+            let text = if line == 1 && raw.starts_with("\u{feff}") { raw[3..raw.len()].clone() } else { raw.clone() }
+            match parse_line(text) {
                 .Blank => {},
                 .Ignored => { ignored += 1 },
-                .Invalid => bad.push(Finding { file, line, problem: .Invalid { text: raw.trim() } }),
-                .Rule { domain } => {
-                    if !first.contains(domain) { first.insert(domain.clone(), rules.len()) }
-                    rules.push(Rule { file, line, domain })
+                .Cancel { .. } => { ignored += 1 },
+                .Invalid => bad.push(Finding { file, line, problem: .Invalid { text: text.trim() } }),
+                .Rules { domains } => {
+                    for domain in domains {
+                        if cancelled.contains(domain) { ignored += 1 } else {
+                            if !first.contains(domain) { first.insert(domain.clone(), rules.len()) }
+                            rules.push(Rule { file, line, domain: domain.clone() })
+                        }
+                    }
                 },
             }
         }
@@ -163,7 +224,6 @@ pub fn check(texts: Vec<str>) -> Report {
 }
 
 fn check_rule(domain: str, index: u64, first: Map<str, u64>) -> Option<Problem> {
-    if !can_match(domain) { return .Some(.Ineffective { domain: domain.clone() }) }
     let seen = first.lookup(domain) ?? index
     if seen != index { return .Some(.Duplicate { domain: domain.clone(), first: seen }) }
     let from: u64 = 0

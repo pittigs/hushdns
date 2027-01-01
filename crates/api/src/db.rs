@@ -145,6 +145,54 @@ fn open_reader(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn has_table(conn: &Connection, name: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![name],
+        |r| r.get(0),
+    )?)
+}
+
+/// Enter the default blocklist into a new database. Runs once per database
+/// (`user_version` 1); afterwards the lists belong to the admin.
+fn seed_blocklists(conn: &mut Connection, is_new: bool) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version >= 1 {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    // Before version 1, every start removed the former default lists and
+    // added HaGeZi. If HaGeZi is there, that already happened; what is in the
+    // table now was chosen by the admin.
+    let migrated: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM blocklists WHERE url = ?1)",
+        params![HAGEZI_PRO_PLUS_URL],
+        |r| r.get(0),
+    )?;
+    let mut seed = is_new;
+    if !migrated {
+        let removed = tx.execute(
+            "DELETE FROM blocklists WHERE url IN (?1, ?2, ?3)",
+            params![
+                "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+                "https://adaway.org/hosts.txt",
+                "https://small.oisd.nl/domainswild2",
+            ],
+        )?;
+        seed |= removed > 0;
+    }
+    if seed {
+        tx.execute(
+            "INSERT OR IGNORE INTO blocklists (name, url, enabled) VALUES (?1, ?2, 1)",
+            params!["HaGeZi Multi PRO++ (Standard)", HAGEZI_PRO_PLUS_URL],
+        )?;
+        info!("Seeded default blocklist into SQLite (HaGeZi Multi PRO++ enabled)");
+    }
+    tx.pragma_update(None, "user_version", 1)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Insert an active bypass on `conn` (the writer or a transaction on it).
 fn insert_bypass(
     conn: &Connection,
@@ -231,6 +279,7 @@ impl Database {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
         let mut conn = Connection::open(path)?;
+        let is_new = !has_table(&conn, "blocklists")?;
 
         // High-concurrency SQLite settings
         conn.execute_batch(
@@ -340,26 +389,7 @@ impl Database {
         migrate_rollups(&mut conn)?;
         migrate_session_token_hashes(&mut conn)?;
 
-        // Remove legacy default blocklists if present (while preserving custom user-added URLs)
-        conn.execute(
-            "DELETE FROM blocklists WHERE url IN (?1, ?2, ?3)",
-            params![
-                "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
-                "https://adaway.org/hosts.txt",
-                "https://small.oisd.nl/domainswild2",
-            ],
-        )?;
-
-        // Seed default blocklist with ONLY HaGeZi Multi PRO++ (Standard) enabled
-        let list_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM blocklists", [], |r| r.get(0))?;
-        conn.execute(
-            "INSERT OR IGNORE INTO blocklists (name, url, enabled) VALUES (?1, ?2, ?3)",
-            params!["HaGeZi Multi PRO++ (Standard)", HAGEZI_PRO_PLUS_URL, 1],
-        )?;
-        if list_count == 0 {
-            info!("Seeded default blocklist into SQLite (HaGeZi Multi PRO++ enabled)");
-        }
+        seed_blocklists(&mut conn, is_new)?;
 
         let readers = if is_in_memory(path) {
             Vec::new()
@@ -1939,6 +1969,39 @@ mod tests {
 
         drop(db);
         cleanup_db_files(&path);
+    }
+
+    #[test]
+    fn test_restart_keeps_the_admins_blocklists() {
+        let path = std::env::temp_dir().join(format!("hushdns-lists-{}.db", std::process::id()));
+        let cleanup = || {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+        };
+        cleanup();
+        let steven = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts";
+        let urls = |db: &Database| -> Vec<String> {
+            let lists = db.list_blocklists().unwrap();
+            lists.into_iter().map(|l| l.url).collect()
+        };
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(urls(&db), [HAGEZI_PRO_PLUS_URL]);
+        let hagezi = db.list_blocklists().unwrap()[0].id;
+        db.add_blocklist("Steven", steven).unwrap();
+        // Same database as written by a version without `user_version`
+        db.writer().pragma_update(None, "user_version", 0).unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(urls(&db), [HAGEZI_PRO_PLUS_URL, steven]);
+
+        db.delete_blocklist(hagezi).unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(urls(&db), [steven]);
+        drop(db);
+        cleanup();
     }
 
     #[test]

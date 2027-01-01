@@ -770,6 +770,7 @@ dependencies = [
  "arc-swap",
  "chrono",
  "hickory-proto",
+ "idna",
  "moka",
  "parking_lot",
  "quinn",

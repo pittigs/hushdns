@@ -1,6 +1,6 @@
 namespace blocklist_lint
 
-fn rule(domain: str) -> Parsed { .Rule { domain: domain.clone() } }
+fn rule(domain: str) -> Parsed { .Rules { domains: [domain.clone()] } }
 
 // The same inputs as the parser tests in crates/core/src/filter.rs.
 test "hosts format with comments and CRLF" {
@@ -26,17 +26,41 @@ test "adblock rules, comments and exceptions" {
 }
 
 test "invalid entries" {
-    for line in ["nodot", "/path/only.test", "bad*.test", "0.0.0.0", "||com^", "||"] {
+    for line in ["nodot", "/path/only.test", "bad*.test", "0.0.0.0", "||", "a..b.test", "1.2.3.4", "||1.2.3.4^"] {
         assert parse_line(line) == .Invalid
     }
 }
 
-test "names no query can carry are ineffective" {
-    let r = check(["||example.com$$third-party\nmünchen.test\na..b.test\nok_1-x.test\n"])
-    assert r.rules.len() == 4
-    assert r.findings.len() == 3
-    assert r.findings[0].problem == .Ineffective { domain: "example.com$$third-party" }
-    assert r.findings[2].line == 3
+test "rules for parts of a page are not domain rules" {
+    for line in [
+        "shop.test##.ad-banner", "news.test#@#.ad", "||video.test^*/ads.js$$script",
+        "||cdn.test^$$script,domain=foo.test", "||cdn.test^$$third-party,script",
+    ] {
+        assert parse_line(line) == .Invalid
+    }
+}
+
+test "whole-domain rules, top-level domains and comments" {
+    assert parse_line("||x.test") == rule("x.test")
+    assert parse_line("||x.test$$third-party") == rule("x.test")
+    assert parse_line("||X.test^$$all # note") == rule("x.test")
+    assert parse_line("||zip^") == rule("zip")
+}
+
+test "every name of a hosts line" {
+    assert parse_line("0.0.0.0 one.test two.test localhost")
+        == .Rules { domains: ["one.test", "two.test"] }
+}
+
+test "badfilter cancels rules of the same list" {
+    let r = check(["||bad.test^\n||bad.test^$$badfilter\n||other.test^\n", "bad.test\n"])
+    assert r.unique == 2
+    assert r.ignored == 2
+}
+
+test "international names use Punycode" {
+    assert parse_line("||BÜCHER.example^") == rule("xn--bcher-kva.example")
+    assert check(["bücher.example\nxn--bcher-kva.example\n"]).unique == 1
 }
 
 test "Unicode whitespace separates like in Rust" {
@@ -48,8 +72,8 @@ test "Unicode whitespace separates like in Rust" {
 test "label length limit" {
     let label = ""
     for _ in 0..63 { label.push("a") }
-    assert can_match("$label.test")
-    assert !can_match("a$label.test")
+    assert parse_line("$label.test") == rule("$label.test")
+    assert parse_line("a$label.test") == .Invalid
 }
 
 test "duplicates across files and formats" {

@@ -1,17 +1,16 @@
 # blocklist-lint
 
-Prüft Blocklisten so, wie hushdns sie liest (`FilterEngine::load_hosts_str` in
+Prüft Blocklisten so, wie hushdns sie liest (`parse_list` in
 [`crates/core/src/filter.rs`](../../crates/core/src/filter.rs)), und meldet:
 
 | Meldung | Bedeutung |
 |---|---|
-| `ungültig` | hushdns verwirft die Zeile |
-| `wirkungslos` | hushdns lädt die Regel, aber kein DNS-Name kann auf sie passen, z. B. `\|\|example.com$third-party` ohne `^` |
+| `ungültig` | hushdns verwirft die Zeile, z. B. kosmetische Regeln (`a.test##.ad`) oder Regeln nur für Skripte (`$script`) |
 | `doppelt` | dieselbe Domain steht schon weiter oben |
 | `abgedeckt` | eine übergeordnete Domain sperrt sie bereits |
 
 Mehrere Dateien werden wie in hushdns als eine gemeinsame Menge geprüft. Kommentare zählen nicht;
-`@@`-Ausnahmen und Hosts-Standardeinträge wie `localhost` zählen als „ignoriert“.
+`@@`-Ausnahmen, `$badfilter`-Regeln und Hosts-Standardeinträge wie `localhost` zählen als „ignoriert“.
 
 Das Tool ist ein Experiment mit der Sprache [Blood](https://github.com/anomalyco/blood) (pre-alpha).
 Es gehört weder zum `hushdns`-Binary noch zur CI. Die Compiler-Version ist in `package.blood` festgelegt.

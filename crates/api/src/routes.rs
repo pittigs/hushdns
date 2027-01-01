@@ -4,6 +4,7 @@ use crate::auth::{
 };
 use crate::db::{BlocklistRecord, BypassRequest, CustomRule, Database, StatsSnapshot, StoredQuery};
 use crate::error::{is_constraint_violation, AppError};
+use crate::lists::{ListReloader, Scope};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
@@ -14,6 +15,7 @@ use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use hushdns_core::arp::{normalize_mac, ArpTable};
 use hushdns_core::bypass::{BypassManager, ClientBypass};
+use hushdns_core::domain::normalize_domain;
 use hushdns_core::filter::FilterEngine;
 use hushdns_core::local_dns::{LocalDnsRecord, LocalDnsStore};
 use hushdns_core::server::DnsServer;
@@ -33,6 +35,7 @@ struct FrontendAssets;
 pub struct AppState {
     pub db: Database,
     pub filter: Arc<FilterEngine>,
+    pub lists: Arc<ListReloader>,
     pub dns_server: Arc<DnsServer>,
     pub bypass: Arc<BypassManager>,
     pub arp: Arc<ArpTable>,
@@ -168,6 +171,16 @@ struct ActionResult {
     message: String,
 }
 
+/// Result of an action that downloads blocklists.
+#[derive(Serialize)]
+struct ListActionResult {
+    /// `false` if a download failed; earlier rules of that list stay active.
+    ok: bool,
+    message: String,
+    /// Names of the lists that could not be downloaded.
+    failed: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct UpsertLocalDnsPayload {
     domain: String,
@@ -266,49 +279,15 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Reload custom rules and enabled remote blocklists into the live FilterEngine
-pub async fn reload_all_filters(db: &Database, filter: &FilterEngine) -> anyhow::Result<usize> {
-    filter.clear_all();
-
-    let lists = db.call(|db| db.list_blocklists()).await?;
-    let mut total_loaded = 0usize;
-
-    for list in lists.into_iter().filter(|l| l.enabled) {
-        match filter.load_from_url(&list.url).await {
-            Ok(count) => {
-                total_loaded += count;
-                let id = list.id;
-                if let Err(e) = db
-                    .call(move |db| db.update_blocklist_count(id, count))
-                    .await
-                {
-                    warn!(
-                        "Failed to store rule count for blocklist '{}': {e:#}",
-                        list.name
-                    );
-                }
-            }
-            Err(e) => {
-                warn!("Failed to refresh blocklist '{}': {}", list.name, e);
-            }
-        }
-    }
-
-    // Apply user custom rules on top
-    for rule in db.call(|db| db.list_rules()).await? {
-        if rule.rule_type == "allow" {
-            filter.add_allowed(&rule.domain);
-        } else {
-            filter.add_blocked(&rule.domain);
-        }
-    }
-
-    let (blocked, allowed) = filter.count_rules();
-    info!(
-        "Filter reload complete: {} blocked domains, {} allowed domains",
-        blocked, allowed
-    );
-    Ok(total_loaded)
+/// Sync the admin's own rules from SQLite into the live FilterEngine
+pub fn sync_custom_rules(db: &Database, filter: &FilterEngine) -> anyhow::Result<()> {
+    filter.sync_custom(|| {
+        let rules = db.list_rules()?;
+        Ok(rules
+            .into_iter()
+            .map(|r| (r.domain, r.rule_type == "allow"))
+            .collect())
+    })
 }
 
 /// Sync active bypasses from SQLite into the in-memory BypassManager
@@ -868,32 +847,23 @@ async fn add_rule(
     Json(payload): Json<RulePayload>,
 ) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers).await?;
-    let domain = payload
-        .domain
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if domain.is_empty() || !domain.contains('.') {
-        return Err(StatusCode::BAD_REQUEST.into());
-    }
+    let domain = normalize_domain(&payload.domain)
+        .filter(|d| d.contains('.'))
+        .ok_or(StatusCode::BAD_REQUEST)?;
     let rule_type = match payload.rule_type.as_str() {
         "allow" | "whitelist" => "allow",
         _ => "block",
     };
 
     let d = domain.clone();
+    let filter = state.filter.clone();
     state
         .db
-        .call(move |db| db.upsert_rule(&d, rule_type))
+        .call(move |db| {
+            db.upsert_rule(&d, rule_type)?;
+            sync_custom_rules(db, &filter)
+        })
         .await?;
-
-    if rule_type == "allow" {
-        state.filter.remove_blocked(&domain);
-        state.filter.add_allowed(&domain);
-    } else {
-        state.filter.remove_allowed(&domain);
-        state.filter.add_blocked(&domain);
-    }
 
     Ok(Json(ActionResult {
         ok: true,
@@ -908,9 +878,14 @@ async fn delete_rule(
 ) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers).await?;
     let d = domain.clone();
-    state.db.call(move |db| db.delete_rule(&d)).await?;
-    state.filter.remove_blocked(&domain);
-    state.filter.remove_allowed(&domain);
+    let filter = state.filter.clone();
+    state
+        .db
+        .call(move |db| {
+            db.delete_rule(&d)?;
+            sync_custom_rules(db, &filter)
+        })
+        .await?;
 
     Ok(Json(ActionResult {
         ok: true,
@@ -931,7 +906,7 @@ async fn add_list(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<AddListPayload>,
-) -> Result<Json<ActionResult>, AppError> {
+) -> Result<Json<ListActionResult>, AppError> {
     ensure_admin(&state, &headers).await?;
     if payload.name.trim().is_empty() || !payload.url.trim().starts_with("http") {
         return Err(StatusCode::BAD_REQUEST.into());
@@ -943,22 +918,19 @@ async fn add_list(
         Err(e) => return Err(e.into()),
     };
 
-    match state.filter.load_from_url(payload.url.trim()).await {
-        Ok(count) => {
-            if let Err(e) = state
-                .db
-                .call(move |db| db.update_blocklist_count(id, count))
-                .await
-            {
-                warn!("Failed to store rule count for new blocklist #{id}: {e:#}");
-            }
-        }
-        Err(e) => warn!("Failed to load new blocklist '{}': {e:#}", payload.name),
-    }
-
-    Ok(Json(ActionResult {
-        ok: true,
-        message: format!("Added blocklist '{}'", payload.name),
+    let report = state.lists.reload(Scope::One(id)).await?;
+    let ok = !report.failed.contains(&payload.name.trim().to_string());
+    Ok(Json(ListActionResult {
+        ok,
+        message: if ok {
+            format!("Added blocklist '{}'", payload.name)
+        } else {
+            format!(
+                "Added blocklist '{}', but it could not be downloaded; retrying in the background",
+                payload.name
+            )
+        },
+        failed: report.failed,
     }))
 }
 
@@ -975,13 +947,7 @@ async fn toggle_list(
         .call(move |db| db.toggle_blocklist(id, enabled))
         .await?;
 
-    let db = state.db.clone();
-    let filter = state.filter.clone();
-    tokio::spawn(async move {
-        if let Err(e) = reload_all_filters(&db, &filter).await {
-            warn!("Filter reload after blocklist change failed: {e:#}");
-        }
-    });
+    state.lists.spawn_reload(Scope::Stale);
 
     Ok(Json(ActionResult {
         ok: true,
@@ -997,13 +963,7 @@ async fn delete_list(
     ensure_admin(&state, &headers).await?;
     state.db.call(move |db| db.delete_blocklist(id)).await?;
 
-    let db = state.db.clone();
-    let filter = state.filter.clone();
-    tokio::spawn(async move {
-        if let Err(e) = reload_all_filters(&db, &filter).await {
-            warn!("Filter reload after blocklist change failed: {e:#}");
-        }
-    });
+    state.lists.spawn_reload(Scope::Stale);
 
     Ok(Json(ActionResult {
         ok: true,
@@ -1014,13 +974,18 @@ async fn delete_list(
 async fn refresh_lists(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ActionResult>, AppError> {
+) -> Result<Json<ListActionResult>, AppError> {
     ensure_admin(&state, &headers).await?;
-    let count = reload_all_filters(&state.db, &state.filter).await?;
+    let report = state.lists.reload(Scope::All).await?;
+    let mut message = format!("Refreshed blocklists ({} entries loaded)", report.loaded);
+    if !report.failed.is_empty() {
+        message.push_str(&format!("; failed: {}", report.failed.join(", ")));
+    }
 
-    Ok(Json(ActionResult {
-        ok: true,
-        message: format!("Refreshed blocklists ({count} entries loaded)"),
+    Ok(Json(ListActionResult {
+        ok: report.failed.is_empty(),
+        message,
+        failed: report.failed,
     }))
 }
 
@@ -1268,11 +1233,7 @@ async fn admin_upsert_local_dns(
 ) -> Result<Json<LocalDnsRecord>, AppError> {
     ensure_admin(&state, &headers).await?;
 
-    let domain = payload
-        .domain
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let domain = normalize_domain(&payload.domain).ok_or(StatusCode::BAD_REQUEST)?;
     if !is_valid_local_domain(&domain) {
         return Err(StatusCode::BAD_REQUEST.into());
     }
@@ -1633,6 +1594,7 @@ mod tests {
         );
 
         let state = AppState {
+            lists: ListReloader::new(db.clone(), filter.clone(), None),
             db,
             filter,
             dns_server,
@@ -1956,6 +1918,68 @@ mod tests {
         assert!(!resp.ok);
         assert_eq!(resp.upstream, "udp://192.0.2.1:53");
         assert!(resp.error.unwrap().contains("timed out"));
+    }
+
+    fn admin_request(method: Method, uri: &str, token: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                header::COOKIE,
+                format!("{}={token}", crate::auth::SESSION_COOKIE_NAME),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_deleting_own_rule_restores_the_blocklist() {
+        let (state, token) = test_app_state();
+        let app = build_router(state.clone());
+        let list = hushdns_core::filter::parse_list("listed.test\nxn--bcher-kva.test");
+        state.filter.replace_lists(vec![(1, Arc::new(list))]);
+
+        for (domain, stored) in [
+            ("Listed.test", "listed.test"),
+            ("bücher.test", "xn--bcher-kva.test"),
+        ] {
+            let body = format!(r#"{{"domain":"{domain}","rule_type":"allow"}}"#);
+            let req = admin_request(Method::POST, "/api/rules", &token, &body);
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(state.db.list_rules().unwrap()[0].domain, stored);
+            assert!(!state.filter.is_blocked(stored));
+
+            let uri = format!("/api/rules/{stored}");
+            let req = admin_request(Method::DELETE, &uri, &token, "");
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert!(state.filter.is_blocked(stored));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_list_download_is_reported() {
+        let (state, token) = test_app_state();
+        for list in state.db.list_blocklists().unwrap() {
+            state.db.delete_blocklist(list.id).unwrap();
+        }
+        let app = build_router(state);
+        // Port 9 (discard): connection refused
+        let body = r#"{"name":"dead","url":"http://127.0.0.1:9/list.txt"}"#;
+        for (uri, body) in [("/api/lists", body), ("/api/lists/refresh", "")] {
+            let req = admin_request(Method::POST, uri, &token, body);
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json = json_body(resp).await;
+            assert_eq!(json["ok"], false, "{uri}");
+            assert_eq!(json["failed"], serde_json::json!(["dead"]), "{uri}");
+        }
     }
 
     #[tokio::test]

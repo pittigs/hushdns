@@ -9,6 +9,7 @@ frontend/dist/
 *.db
 *.db-shm
 *.db-wal
+*.db-lists/
 
 # OS / editor noise
 .DS_Store
