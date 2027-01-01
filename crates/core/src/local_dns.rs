@@ -69,6 +69,42 @@ impl LocalDnsStore {
             _ => None,
         }
     }
+
+    /// Whether `domain` has a record of any type.
+    pub fn contains(&self, domain: &str) -> bool {
+        let Some(domain) = normalize_domain(domain) else {
+            return false;
+        };
+        let guard = self.records.read();
+        ["A", "AAAA"]
+            .iter()
+            .any(|rtype| guard.contains_key(&(domain.clone(), rtype.to_string())))
+    }
+}
+
+/// Whether `domain` lies in a reverse zone for private, loopback or
+/// link-local addresses. Public servers know nothing about these (RFC 6303).
+pub fn is_private_reverse(domain: &str) -> bool {
+    let name = domain.trim_end_matches('.').to_ascii_lowercase();
+    let in_zone = |zone: &str| {
+        name.strip_suffix(zone)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    };
+    if name.ends_with(".in-addr.arpa") {
+        return ["10", "127", "254.169", "168.192"]
+            .iter()
+            .any(|net| in_zone(&format!("{net}.in-addr.arpa")))
+            || (16..32).any(|n| in_zone(&format!("{n}.172.in-addr.arpa")))
+            || (64..128).any(|n| in_zone(&format!("{n}.100.in-addr.arpa")));
+    }
+    if name.ends_with(".ip6.arpa") {
+        let loopback = format!("1.{}ip6.arpa", "0.".repeat(31));
+        return ["c.f", "d.f", "8.e.f", "9.e.f", "a.e.f", "b.e.f"]
+            .iter()
+            .any(|net| in_zone(&format!("{net}.ip6.arpa")))
+            || name == loopback;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -121,5 +157,32 @@ mod tests {
         // Replacing clears old entries
         store.replace_all(&[]);
         assert_eq!(store.lookup("nas.local", RecordType::A), None);
+    }
+
+    #[test]
+    fn private_reverse_zones() {
+        for name in [
+            "5.1.168.192.in-addr.arpa.",
+            "168.192.in-addr.arpa",
+            "1.0.0.10.IN-ADDR.arpa",
+            "1.0.31.172.in-addr.arpa",
+            "1.0.64.100.in-addr.arpa",
+            "lb._dns-sd._udp.0.1.168.192.in-addr.arpa",
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa",
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa",
+        ] {
+            assert!(is_private_reverse(name), "{name}");
+        }
+        for name in [
+            "8.8.8.8.in-addr.arpa",
+            "1.0.32.172.in-addr.arpa",
+            "1.0.15.172.in-addr.arpa",
+            "1.1.110.in-addr.arpa",
+            "1.0.0.2.ip6.arpa",
+            "168.192.in-addr.arpa.example",
+            "nas.home",
+        ] {
+            assert!(!is_private_reverse(name), "{name}");
+        }
     }
 }

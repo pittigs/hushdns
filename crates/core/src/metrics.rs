@@ -8,8 +8,8 @@ use std::time::Duration;
 ///
 /// `total_queries == blocked + local + cached + forwarded + bypassed + errors`:
 /// every answered query is counted in exactly one of those outcome buckets.
-/// `cache_hits`/`cache_misses` count cache lookups (blocked and local answers
-/// never consult the cache); a bypassed query served from cache is a cache hit
+/// `cache_hits`/`cache_misses` count cache lookups (local answers and names
+/// blocked directly never consult the cache); a bypassed query served from cache is a cache hit
 /// but counted under `bypassed`, not `cached`. `stale_served` is the subset of
 /// `cached`/`bypassed` answers that came from an expired entry (RFC 8767).
 /// `prefetches` counts background refreshes started before an entry expired.

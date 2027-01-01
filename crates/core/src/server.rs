@@ -2,9 +2,10 @@ use crate::arp::ArpTable;
 use crate::bypass::BypassManager;
 use crate::cache::{CacheHit, CacheLookup, DnsCache};
 use crate::filter::FilterEngine;
-use crate::local_dns::LocalDnsStore;
+use crate::local_dns::{is_private_reverse, LocalDnsStore};
 use crate::metrics::{bump, DnsMetrics, MetricsCounters};
 use crate::upstream::UpstreamResolver;
+use crate::wire;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
@@ -12,14 +13,14 @@ use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode}
 use hickory_proto::rr::{DNSClass, RData, Record, RecordType};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::broadcast;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{broadcast, Semaphore};
 use tracing::{debug, error, info, warn};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,13 +100,18 @@ impl Drop for RefreshGuard {
 
 /// TTL for negative answers (NODATA) whose authority section has no SOA.
 pub const DEFAULT_NEGATIVE_TTL_SECS: u32 = 60;
-/// EDNS UDP payload size advertised by background refresh queries
-/// (DNS Flag Day 2020 recommendation; avoids IP fragmentation).
-pub const REFRESH_EDNS_PAYLOAD: u16 = 1232;
+
+/// UDP queries worked on at the same time; further ones are dropped, and
+/// clients repeat them. Keeps a flood from using up the memory.
+const MAX_UDP_IN_FLIGHT: usize = 4096;
+const MAX_TCP_CONNECTIONS: usize = 512;
+const MAX_TCP_CONNECTIONS_PER_IP: usize = 32;
+/// How long a TCP client may take for its next query, or to read a reply.
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whether a client query may be answered from, and its reply stored in, the
-/// shared cache. The cache is keyed by name and type only, so anything that
-/// shapes the answer differently is excluded: non-IN classes, RD=0 (client
+/// shared cache. The cache is keyed by name, type and the DNSSEC flag (DO), so
+/// anything else that shapes the answer is excluded: non-IN classes, RD=0 (client
 /// does not want recursion) and CD=1 (client wants unvalidated data). Such
 /// queries are forwarded as-is and never touch the cache.
 fn is_cacheable_query(request: &Message) -> bool {
@@ -154,21 +160,35 @@ fn negative_ttl(resp: &Message) -> Option<u32> {
     })
 }
 
-/// Query used for background refreshes (prefetch / serve-stale). Built from
-/// the cached question only, never from the triggering client's packet, so a
-/// client's flags or EDNS options cannot shape what gets cached for everyone:
-/// fresh random ID, RD=1, CD=0, class IN, plain EDNS(0) without DO/options.
-fn refresh_query(question: &Query) -> Option<Vec<u8>> {
+fn cache_key(question: &Query, dnssec_ok: bool) -> String {
+    format!(
+        "{}:{}:{}",
+        question
+            .name()
+            .to_ascii()
+            .trim_end_matches('.')
+            .to_ascii_lowercase(),
+        u16::from(question.query_type()),
+        if dnssec_ok { "do" } else { "-" }
+    )
+}
+
+/// The query sent upstream. Built from the question, never a copy of the
+/// client's packet: EDNS only concerns one hop, client options (such as a
+/// client subnet) stay private, and the reply suits everyone it is cached for.
+fn upstream_query(question: &Query, dnssec_ok: bool) -> Message {
     let mut msg = Message::query();
     msg.metadata.recursion_desired = true;
-    msg.metadata.checking_disabled = false;
+    // Ask for the AD flag; `wire::fit_reply` clears it for other clients.
+    msg.metadata.authentic_data = true;
     let mut q = Query::query(question.name().to_lowercase(), question.query_type());
-    q.set_query_class(DNSClass::IN);
+    q.set_query_class(question.query_class());
     msg.add_query(q);
     let mut edns = Edns::new();
-    edns.set_max_payload(REFRESH_EDNS_PAYLOAD);
+    edns.set_max_payload(wire::EDNS_PAYLOAD);
+    edns.set_dnssec_ok(dnssec_ok);
     msg.set_edns(edns);
-    msg.to_vec().ok()
+    msg
 }
 
 /// Send `packet` upstream, record latency, and (if `cacheable`) update the
@@ -189,6 +209,7 @@ async fn forward_and_cache(
         upstream.resolve(packet).await?
     };
     metrics.record_upstream_latency(upstream_start.elapsed());
+    let resp_bytes = wire::strip_opt(resp_bytes);
 
     if cacheable {
         if let Ok(parsed_resp) = Message::from_vec(&resp_bytes) {
@@ -286,8 +307,8 @@ impl DnsServer {
 
     /// Start a background upstream refresh for `key` unless one is already in
     /// flight. Returns whether a refresh was started.
-    fn spawn_refresh(&self, key: &str, question: &Query) -> bool {
-        let Some(packet) = refresh_query(question) else {
+    fn spawn_refresh(&self, key: &str, question: &Query, dnssec_ok: bool) -> bool {
+        let Ok(packet) = upstream_query(question, dnssec_ok).to_vec() else {
             return false;
         };
         if !self.refreshing.lock().insert(key.to_string()) {
@@ -369,15 +390,21 @@ impl DnsServer {
     }
 
     async fn run_udp_loop(self: Arc<Self>, socket: Arc<UdpSocket>) {
+        let slots = Arc::new(Semaphore::new(MAX_UDP_IN_FLIGHT));
         let mut buf = vec![0u8; 4096];
         loop {
             match socket.recv_from(&mut buf).await {
                 Ok((len, peer)) => {
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        debug!("Too many queries in progress, dropping one from {peer}");
+                        continue;
+                    };
                     let packet = buf[..len].to_vec();
                     let srv = self.clone();
                     let sock = socket.clone();
                     tokio::spawn(async move {
-                        if let Some(response) = srv.handle_packet(&packet, peer).await {
+                        let _slot = slot;
+                        if let Some(response) = srv.handle_packet(&packet, peer, true).await {
                             if let Err(e) = sock.send_to(&response, peer).await {
                                 warn!("Failed to send UDP response to {}: {}", peer, e);
                             }
@@ -386,335 +413,367 @@ impl DnsServer {
                 }
                 Err(e) => {
                     error!("UDP recv_from error: {}", e);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
         }
     }
 
     async fn run_tcp_loop(self: Arc<Self>, listener: TcpListener) {
+        let slots = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+        let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::default();
         loop {
             match listener.accept().await {
-                Ok((mut stream, peer)) => {
+                Ok((stream, peer)) => {
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        debug!("Too many TCP connections, closing one from {peer}");
+                        continue;
+                    };
+                    let Some(ip_slot) = IpSlot::acquire(&per_ip, peer.ip()) else {
+                        debug!("Too many TCP connections from {peer}");
+                        continue;
+                    };
                     let srv = self.clone();
                     tokio::spawn(async move {
-                        let mut len_buf = [0u8; 2];
-                        if stream.read_exact(&mut len_buf).await.is_err() {
-                            return;
-                        }
-                        let msg_len = u16::from_be_bytes(len_buf) as usize;
-                        if msg_len == 0 || msg_len > 65535 {
-                            return;
-                        }
-                        let mut packet = vec![0u8; msg_len];
-                        if stream.read_exact(&mut packet).await.is_err() {
-                            return;
-                        }
-
-                        if let Some(response) = srv.handle_packet(&packet, peer).await {
-                            let resp_len = (response.len() as u16).to_be_bytes();
-                            let _ = stream.write_all(&resp_len).await;
-                            let _ = stream.write_all(&response).await;
-                        }
+                        let _slots = (slot, ip_slot);
+                        srv.serve_tcp_client(stream, peer).await;
                     });
                 }
                 Err(e) => {
                     error!("TCP accept error: {}", e);
+                    // Out of file descriptors, for example: do not spin.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
         }
     }
 
-    async fn handle_packet(&self, packet: &[u8], peer: SocketAddr) -> Option<Vec<u8>> {
+    /// Answer queries on one connection until the client closes it, stays
+    /// silent for [`TCP_IDLE_TIMEOUT`] or sends garbage (RFC 7766).
+    async fn serve_tcp_client(&self, mut stream: TcpStream, peer: SocketAddr) {
+        let _ = stream.set_nodelay(true);
+        loop {
+            let read = async {
+                let len = stream.read_u16().await?;
+                let mut packet = vec![0u8; usize::from(len)];
+                stream.read_exact(&mut packet).await?;
+                Ok::<_, std::io::Error>(packet)
+            };
+            let Ok(Ok(packet)) = tokio::time::timeout(TCP_IDLE_TIMEOUT, read).await else {
+                return;
+            };
+            let Some(response) = self.handle_packet(&packet, peer, false).await else {
+                return;
+            };
+            let Ok(len) = u16::try_from(response.len()) else {
+                return;
+            };
+            let mut framed = len.to_be_bytes().to_vec();
+            framed.extend_from_slice(&response);
+            let write = stream.write_all(&framed);
+            if !matches!(
+                tokio::time::timeout(TCP_IDLE_TIMEOUT, write).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+        }
+    }
+
+    /// Answer one packet, or `None` if it deserves no reply. `udp` limits the
+    /// reply to the size the client accepts.
+    async fn handle_packet(&self, packet: &[u8], peer: SocketAddr, udp: bool) -> Option<Vec<u8>> {
         let start = Instant::now();
         let request = match Message::from_vec(packet) {
             Ok(msg) => msg,
             Err(e) => {
-                warn!("Invalid DNS packet from {}: {}", peer, e);
+                debug!("Invalid DNS packet from {}: {}", peer, e);
                 return None;
             }
         };
-
-        let query = match request.queries.first() {
-            Some(q) => q,
-            None => return None,
+        if request.metadata.message_type == MessageType::Response {
+            // Never answer an answer: two servers could keep each other busy.
+            return None;
+        }
+        if request.metadata.op_code != OpCode::Query {
+            let reply = reply_to(&request, ResponseCode::NotImp).to_vec().ok()?;
+            return Some(wire::fit_reply(reply, &request, packet, udp));
+        }
+        let [query] = request.queries.as_slice() else {
+            return reply_to(&request, ResponseCode::FormErr).to_vec().ok();
         };
 
         bump(&self.metrics.total_queries);
+        // IPv4 clients of a dual-stack socket show up as `::ffff:a.b.c.d`.
+        let client_ip = peer.ip().to_canonical();
+        let client_mac = self.arp.lookup(client_ip);
+        let client_ip = client_ip.to_string();
         let domain = query.name().to_ascii().trim_end_matches('.').to_string();
-        let qtype = query.query_type();
-        let qtype_str = qtype.to_string();
-        let client_ip = peer.ip().to_string();
-        let client_mac = self.arp.lookup(peer.ip());
-
-        // 0. Check Local DNS overrides FIRST (before blocklist & cache)
-        if let Some((ip, ttl)) = self.local_dns.lookup(&domain, qtype) {
-            bump(&self.metrics.local);
-            let reply = build_local_response(&request, query.name().clone(), ip, ttl);
-            let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-            debug!(
-                "LOCAL {} ({}) -> {} (ttl={}s) for {} in {:.2}ms",
-                domain, qtype_str, ip, ttl, client_ip, latency_ms
-            );
-
-            let _ = self.event_tx.send(QueryEvent {
-                timestamp: Utc::now(),
-                client_ip,
-                client_mac,
-                domain,
-                query_type: qtype_str,
-                status: QueryStatus::Local,
-                upstream: Some("local-dns".to_string()),
-                latency_ms,
-            });
-
-            return reply.to_vec().ok();
-        }
-
-        let would_block = self.filter.is_blocked(&domain);
         let is_bypassed = self
             .bypass
             .active_bypass_for(&client_ip, client_mac.as_deref())
             .is_some();
 
-        // 1. Block unless the client has an active bypass
-        if would_block && !is_bypassed {
-            bump(&self.metrics.blocked);
-            let reply = build_blocked_response(&request, query.name().clone(), qtype);
-            let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-            debug!(
-                "BLOCKED {} ({}) for {} in {:.2}ms",
-                domain, qtype_str, client_ip, latency_ms
-            );
+        let answer = self.answer(&request, query, &domain, is_bypassed).await;
+        bump(match answer.status {
+            QueryStatus::Blocked => &self.metrics.blocked,
+            QueryStatus::Bypassed => &self.metrics.bypassed,
+            QueryStatus::Cached => &self.metrics.cached,
+            QueryStatus::Forwarded => &self.metrics.forwarded,
+            QueryStatus::Local => &self.metrics.local,
+            QueryStatus::Error => &self.metrics.errors,
+        });
+        let event = QueryEvent {
+            timestamp: Utc::now(),
+            client_ip,
+            client_mac,
+            domain,
+            query_type: query.query_type().to_string(),
+            status: answer.status,
+            upstream: answer.source,
+            latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+        };
+        debug!(
+            "{:?} {} ({}) for {} via {:?} in {:.2}ms",
+            event.status,
+            event.domain,
+            event.query_type,
+            event.client_ip,
+            event.upstream,
+            event.latency_ms
+        );
+        let _ = self.event_tx.send(event);
 
-            let _ = self.event_tx.send(QueryEvent {
-                timestamp: Utc::now(),
-                client_ip,
-                client_mac,
-                domain,
-                query_type: qtype_str,
-                status: QueryStatus::Blocked,
-                upstream: None,
-                latency_ms,
-            });
+        Some(wire::fit_reply(answer.packet?, &request, packet, udp))
+    }
 
-            return reply.to_vec().ok();
+    async fn answer(
+        &self,
+        request: &Message,
+        query: &Query,
+        domain: &str,
+        is_bypassed: bool,
+    ) -> Answer {
+        // 0. Local DNS overrides FIRST (before blocklist & cache)
+        if let Some(reply) = self.local_reply(request, query, domain) {
+            return Answer::new(reply, QueryStatus::Local, Some("local-dns".to_string()));
         }
 
-        // 2. Check In-Memory TTL Cache
-        let cache_key = format!("{}:{}", domain.to_ascii_lowercase(), qtype_str);
-        let cacheable = is_cacheable_query(&request);
+        // 1. Block unless the client has an active bypass
+        let would_block = self.filter.is_blocked(domain);
+        if would_block && !is_bypassed {
+            return Answer::blocked(request, query);
+        }
+        // An allowed or bypassed name may also lead to a blocked one.
+        let check_cnames = !is_bypassed && !self.filter.is_allowed(domain);
+        let status = |normal| {
+            if would_block {
+                QueryStatus::Bypassed
+            } else {
+                normal
+            }
+        };
+
+        // 2. In-memory TTL cache
+        let dnssec_ok = request.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
+        let key = cache_key(query, dnssec_ok);
+        let cacheable = is_cacheable_query(request);
         let lookup = if cacheable {
             self.cache
-                .lookup_with_stale(&cache_key, request.metadata.id)
+                .lookup_with_stale(&key, request.metadata.id)
                 .await
         } else {
             CacheLookup::Miss
         };
         let cached = match lookup {
             CacheLookup::Fresh(hit) => {
-                if self.should_prefetch(&hit) && self.spawn_refresh(&cache_key, query) {
+                if self.should_prefetch(&hit) && self.spawn_refresh(&key, query, dnssec_ok) {
                     bump(&self.metrics.prefetches);
-                    debug!("PREFETCH {} ({})", domain, qtype_str);
+                    debug!("PREFETCH {} ({})", domain, query.query_type());
                 }
                 Some((hit.packet, "cache"))
             }
             CacheLookup::Stale(stale) => {
                 // RFC 8767: answer now, refresh in the background.
                 bump(&self.metrics.stale_served);
-                self.spawn_refresh(&cache_key, query);
+                self.spawn_refresh(&key, query, dnssec_ok);
                 Some((stale, "cache-stale"))
             }
             CacheLookup::Miss => None,
         };
-        if let Some((cached_bytes, cache_source)) = cached {
-            let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let status = if would_block && is_bypassed {
-                bump(&self.metrics.bypassed);
-                QueryStatus::Bypassed
-            } else {
-                bump(&self.metrics.cached);
-                QueryStatus::Cached
-            };
+        if let Some((packet, source)) = cached {
             bump(&self.metrics.cache_hits);
-            debug!(
-                "CACHED/{:?} {} ({}) for {} in {:.2}ms",
-                status, domain, qtype_str, client_ip, latency_ms
-            );
-
-            let _ = self.event_tx.send(QueryEvent {
-                timestamp: Utc::now(),
-                client_ip,
-                client_mac,
-                domain,
-                query_type: qtype_str,
-                status,
-                upstream: Some(cache_source.to_string()),
-                latency_ms,
-            });
-
-            return Some(cached_bytes);
+            if check_cnames && self.leads_to_blocked(domain, &packet) {
+                return Answer::blocked(request, query);
+            }
+            return Answer {
+                packet: Some(packet),
+                status: status(QueryStatus::Cached),
+                source: Some(source.to_string()),
+            };
         }
-
         bump(&self.metrics.cache_misses);
 
-        // 3. Forward to Upstream (DoH / DoQ / UDP)
+        // 3. Forward to upstream (DoH / DoQ / UDP)
+        let mut outgoing = upstream_query(query, dnssec_ok);
+        outgoing.metadata.recursion_desired = request.metadata.recursion_desired;
+        outgoing.metadata.checking_disabled = request.metadata.checking_disabled;
         let upstream = self.upstream.load_full();
         let race = self.race_upstreams_enabled();
-        match forward_and_cache(
-            &upstream,
-            &self.cache,
-            &self.metrics,
-            cache_key,
-            packet,
-            race,
-            cacheable,
-        )
-        .await
-        {
-            Ok((resp_bytes, upstream_name)) => {
-                let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-
-                let status = if would_block && is_bypassed {
-                    bump(&self.metrics.bypassed);
-                    QueryStatus::Bypassed
-                } else {
-                    bump(&self.metrics.forwarded);
-                    QueryStatus::Forwarded
-                };
-
-                debug!(
-                    "{:?} {} ({}) via {} in {:.2}ms",
-                    status, domain, qtype_str, upstream_name, latency_ms
-                );
-
-                let _ = self.event_tx.send(QueryEvent {
-                    timestamp: Utc::now(),
-                    client_ip,
-                    client_mac,
-                    domain,
-                    query_type: qtype_str,
-                    status,
-                    upstream: Some(upstream_name),
-                    latency_ms,
-                });
-
-                Some(resp_bytes)
+        let result = match outgoing.to_vec() {
+            Ok(packet) => {
+                forward_and_cache(
+                    &upstream,
+                    &self.cache,
+                    &self.metrics,
+                    key,
+                    &packet,
+                    race,
+                    cacheable,
+                )
+                .await
             }
+            Err(e) => Err(e.into()),
+        };
+        match result {
+            Ok((packet, _)) if check_cnames && self.leads_to_blocked(domain, &packet) => {
+                Answer::blocked(request, query)
+            }
+            Ok((packet, upstream_name)) => Answer {
+                packet: Some(packet),
+                status: status(QueryStatus::Forwarded),
+                source: Some(upstream_name),
+            },
             Err(e) => {
-                bump(&self.metrics.errors);
-                let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
                 warn!("Upstream resolution failed for {}: {}", domain, e);
+                let reply = reply_to(request, ResponseCode::ServFail);
+                Answer::new(reply, QueryStatus::Error, None)
+            }
+        }
+    }
 
-                let _ = self.event_tx.send(QueryEvent {
-                    timestamp: Utc::now(),
-                    client_ip,
-                    client_mac,
-                    domain,
-                    query_type: qtype_str,
-                    status: QueryStatus::Error,
-                    upstream: None,
-                    latency_ms,
-                });
+    /// Answer for names that must not leave the network: configured local
+    /// names (empty for types without a record) and private reverse zones.
+    fn local_reply(&self, request: &Message, query: &Query, domain: &str) -> Option<Message> {
+        if let Some((ip, ttl)) = self.local_dns.lookup(domain, query.query_type()) {
+            let mut reply = reply_to(request, ResponseCode::NoError);
+            reply.add_answer(Record::from_rdata(query.name().clone(), ttl, ip_rdata(ip)));
+            return Some(reply);
+        }
+        if self.local_dns.contains(domain) {
+            return Some(reply_to(request, ResponseCode::NoError));
+        }
+        // A router used as the only upstream knows the names of its devices.
+        if is_private_reverse(domain) && !self.upstream.load().is_lan_only() {
+            return Some(reply_to(request, ResponseCode::NXDomain));
+        }
+        None
+    }
 
-                let mut servfail = Message::new(
-                    request.metadata.id,
-                    MessageType::Response,
-                    request.metadata.op_code,
-                );
-
-                servfail.metadata.recursion_desired = request.metadata.recursion_desired;
-
-                servfail.metadata.recursion_available = true;
-
-                servfail.metadata.response_code = ResponseCode::ServFail;
-                for q in &request.queries {
-                    servfail.add_query(q.clone());
+    /// Whether the reply redirects to a blocked name ("CNAME cloaking").
+    fn leads_to_blocked(&self, domain: &str, packet: &[u8]) -> bool {
+        let Ok(reply) = Message::from_vec(packet) else {
+            return false;
+        };
+        reply.answers.iter().any(|record| match &record.data {
+            RData::CNAME(target) => {
+                let target = target.0.to_ascii();
+                let blocked = self.filter.is_blocked(&target);
+                if blocked {
+                    debug!("{domain} is an alias of blocked {target}");
                 }
-                servfail.to_vec().ok()
+                blocked
+            }
+            _ => false,
+        })
+    }
+}
+
+/// Reply to one query, before it is fitted to the client.
+struct Answer {
+    packet: Option<Vec<u8>>,
+    status: QueryStatus,
+    /// Upstream or other source, for the query log.
+    source: Option<String>,
+}
+
+impl Answer {
+    fn new(reply: Message, status: QueryStatus, source: Option<String>) -> Self {
+        Self {
+            packet: reply.to_vec().ok(),
+            status,
+            source,
+        }
+    }
+
+    fn blocked(request: &Message, query: &Query) -> Self {
+        let ip: IpAddr = match query.query_type() {
+            RecordType::A => Ipv4Addr::UNSPECIFIED.into(),
+            RecordType::AAAA => Ipv6Addr::UNSPECIFIED.into(),
+            _ => {
+                let reply = reply_to(request, ResponseCode::NXDomain);
+                return Self::new(reply, QueryStatus::Blocked, None);
+            }
+        };
+        let mut reply = reply_to(request, ResponseCode::NoError);
+        reply.add_answer(Record::from_rdata(query.name().clone(), 60, ip_rdata(ip)));
+        Self::new(reply, QueryStatus::Blocked, None)
+    }
+}
+
+/// Counts one TCP connection of a client until it is dropped.
+struct IpSlot {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl IpSlot {
+    fn acquire(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<Self> {
+        let mut open = counts.lock();
+        let count = open.entry(ip).or_insert(0);
+        if *count >= MAX_TCP_CONNECTIONS_PER_IP {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            counts: counts.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut open = self.counts.lock();
+        if let Some(count) = open.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.ip);
             }
         }
     }
 }
 
-fn build_blocked_response(
-    request: &Message,
-    qname: hickory_proto::rr::Name,
-    qtype: RecordType,
-) -> Message {
-    let mut response = Message::new(
+fn reply_to(request: &Message, code: ResponseCode) -> Message {
+    let mut reply = Message::new(
         request.metadata.id,
         MessageType::Response,
         request.metadata.op_code,
     );
-    response.metadata.recursion_desired = request.metadata.recursion_desired;
-    response.metadata.recursion_available = true;
-
+    reply.metadata.recursion_desired = request.metadata.recursion_desired;
+    reply.metadata.recursion_available = true;
+    reply.metadata.response_code = code;
     for q in &request.queries {
-        response.add_query(q.clone());
+        reply.add_query(q.clone());
     }
-
-    match qtype {
-        RecordType::A => {
-            response.metadata.response_code = ResponseCode::NoError;
-            response.add_answer(Record::from_rdata(
-                qname,
-                60,
-                RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::UNSPECIFIED)),
-            ));
-        }
-        RecordType::AAAA => {
-            response.metadata.response_code = ResponseCode::NoError;
-            response.add_answer(Record::from_rdata(
-                qname,
-                60,
-                RData::AAAA(hickory_proto::rr::rdata::AAAA(Ipv6Addr::UNSPECIFIED)),
-            ));
-        }
-        _ => {
-            response.metadata.response_code = ResponseCode::NXDomain;
-        }
-    }
-
-    response
+    reply
 }
 
-fn build_local_response(
-    request: &Message,
-    qname: hickory_proto::rr::Name,
-    ip: IpAddr,
-    ttl: u32,
-) -> Message {
-    let mut response = Message::new(
-        request.metadata.id,
-        MessageType::Response,
-        request.metadata.op_code,
-    );
-    response.metadata.recursion_desired = request.metadata.recursion_desired;
-    response.metadata.recursion_available = true;
-    response.metadata.response_code = ResponseCode::NoError;
-
-    for q in &request.queries {
-        response.add_query(q.clone());
-    }
-
+fn ip_rdata(ip: IpAddr) -> RData {
     match ip {
-        IpAddr::V4(v4) => {
-            response.add_answer(Record::from_rdata(
-                qname,
-                ttl,
-                RData::A(hickory_proto::rr::rdata::A(v4)),
-            ));
-        }
-        IpAddr::V6(v6) => {
-            response.add_answer(Record::from_rdata(
-                qname,
-                ttl,
-                RData::AAAA(hickory_proto::rr::rdata::AAAA(v6)),
-            ));
-        }
+        IpAddr::V4(v4) => RData::A(hickory_proto::rr::rdata::A(v4)),
+        IpAddr::V6(v6) => RData::AAAA(hickory_proto::rr::rdata::AAAA(v6)),
     }
-
-    response
 }
 
 #[cfg(test)]
@@ -757,7 +816,7 @@ mod tests {
         let pkt = build_query_packet("nas.local.", RecordType::A, 0x1234);
         let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
 
-        let resp_bytes = server.handle_packet(&pkt, peer).await.unwrap();
+        let resp_bytes = server.handle_packet(&pkt, peer, true).await.unwrap();
         let resp = Message::from_vec(&resp_bytes).unwrap();
         assert_eq!(resp.metadata.id, 0x1234);
         assert_eq!(resp.metadata.response_code, ResponseCode::NoError);

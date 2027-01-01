@@ -8,7 +8,7 @@ use hushdns_core::bypass::BypassManager;
 use hushdns_core::filter::FilterEngine;
 use hushdns_core::local_dns::LocalDnsStore;
 use hushdns_core::server::DnsServer;
-use hushdns_core::upstream::{UpstreamResolver, DEFAULT_DNS_SB_DOH};
+use hushdns_core::upstream::{set_bootstrap_servers, UpstreamResolver, DEFAULT_DNS_SB_DOH};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,6 +50,17 @@ struct Args {
         env = "DNS_UPSTREAMS"
     )]
     upstream: Vec<String>,
+
+    /// Plain DNS servers (IP addresses) that look up the host names of DoH and
+    /// DoQ upstreams. Asked directly, so this also works when hushdns is the
+    /// resolver of its own machine.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_values = ["185.222.222.222", "45.11.45.11"],
+        env = "DNS_BOOTSTRAP"
+    )]
+    bootstrap_dns: Vec<IpAddr>,
 
     /// Initial admin password. Applied only on first start (no password yet),
     /// unless --reset-admin-password is also given.
@@ -181,6 +192,7 @@ async fn main() -> anyhow::Result<()> {
     }
     spawn_maintenance_task(db.clone());
 
+    set_bootstrap_servers(&args.bootstrap_dns);
     let upstream = resolve_initial_upstreams(&db, &args.upstream)?;
     info!(
         "Configured upstreams: {:?}",
@@ -485,6 +497,23 @@ mod tests {
         .unwrap();
         assert!(!a.serve_stale && !a.prefetch && a.race_upstreams);
         assert_eq!(a.serve_stale_window_secs, 3600);
+    }
+
+    #[test]
+    fn bootstrap_servers_are_ip_addresses() {
+        let parse = |v: &str| {
+            Args::try_parse_from(["hushdns", "--bootstrap-dns", v]).map(|a| a.bootstrap_dns)
+        };
+        let ips = parse("9.9.9.9,2620:fe::fe").unwrap();
+        assert_eq!(ips.len(), 2);
+        assert!(parse("dns.example").is_err());
+        assert_eq!(
+            Args::try_parse_from(["hushdns"])
+                .unwrap()
+                .bootstrap_dns
+                .len(),
+            2
+        );
     }
 
     #[test]

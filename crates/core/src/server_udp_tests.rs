@@ -5,7 +5,8 @@ use super::*;
 use crate::bypass::ClientBypass;
 use crate::local_dns::LocalDnsRecord;
 use crate::test_support::{
-    first_a, query_packet, udp_exchange, wait_until, Behavior, FakeUpstream,
+    first_a, query_packet, serve_tcp, tcp_receive, tcp_send, udp_exchange, wait_until, Behavior,
+    FakeUpstream,
 };
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ pub(crate) fn resolver(upstreams: &[&FakeUpstream]) -> Arc<UpstreamResolver> {
 pub(crate) struct TestServer {
     pub(crate) server: Arc<DnsServer>,
     pub(crate) addr: SocketAddr,
+    pub(crate) tcp_addr: SocketAddr,
     pub(crate) filter: Arc<FilterEngine>,
     pub(crate) bypass: Arc<BypassManager>,
     task: tokio::task::JoinHandle<Result<()>>,
@@ -65,11 +67,13 @@ impl TestServer {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = udp.local_addr().unwrap();
+        let tcp_addr = tcp.local_addr().unwrap();
         let task = tokio::spawn(server.clone().serve(udp, tcp));
 
         Self {
             server,
             addr,
+            tcp_addr,
             filter,
             bypass,
             task,
@@ -593,7 +597,7 @@ async fn nodata_ttl_comes_from_soa() {
     let hit = ts
         .server
         .cache()
-        .lookup("nodata.example:A", 2)
+        .lookup("nodata.example:1:-", 2)
         .await
         .unwrap();
     assert_eq!(
@@ -608,7 +612,7 @@ async fn nodata_ttl_comes_from_soa() {
     let hit = ts
         .server
         .cache()
-        .lookup("nosoa.example:A", 4)
+        .lookup("nosoa.example:1:-", 4)
         .await
         .unwrap();
     assert_eq!(
@@ -627,7 +631,7 @@ async fn nxdomain_with_soa_is_negatively_cached() {
     assert_eq!(again.metadata.response_code, ResponseCode::NXDomain);
     assert_eq!(again.metadata.id, 2);
     assert_eq!(up.queries(), 1);
-    let hit = ts.server.cache().lookup("nx.example:A", 3).await.unwrap();
+    let hit = ts.server.cache().lookup("nx.example:1:-", 3).await.unwrap();
     assert_eq!(
         hit.ttl,
         Duration::from_secs(90),
@@ -670,8 +674,8 @@ async fn refresh_query_is_normalized_not_the_clients_packet() {
     assert_eq!(q.query_type(), RecordType::A);
     assert_eq!(q.query_class(), DNSClass::IN);
     let edns = refresh.edns.as_ref().expect("plain EDNS(0)");
-    assert!(!edns.flags().dnssec_ok, "client DO bit not copied");
-    assert_eq!(edns.max_payload(), REFRESH_EDNS_PAYLOAD);
+    assert!(edns.flags().dnssec_ok, "this entry is for DO=1 clients");
+    assert_eq!(edns.max_payload(), wire::EDNS_PAYLOAD);
     assert!(
         edns.options().options.is_empty(),
         "client options not copied"
@@ -718,4 +722,241 @@ fn cache_action_rules() {
         0,
     ));
     assert_eq!(cache_action(&sf), CacheAction::Skip);
+}
+
+// --- Large replies and TCP --------------------------------------------------
+
+/// Ten TXT records of 100 bytes each do not fit into 512 bytes.
+fn big(req: &Message) -> Vec<u8> {
+    use hickory_proto::rr::rdata::TXT;
+    let bytes = crate::test_support::response(req, ResponseCode::NoError, None, 0);
+    let mut m = Message::from_vec(&bytes).unwrap();
+    for _ in 0..10 {
+        m.add_answer(Record::from_rdata(
+            req.queries[0].name().clone(),
+            300,
+            RData::TXT(TXT::try_new([vec![b'x'; 100]].into_iter()).unwrap()),
+        ));
+    }
+    m.to_vec().unwrap()
+}
+
+#[tokio::test]
+async fn large_reply_is_fetched_over_tcp_and_reaches_tcp_clients_whole() {
+    let up = FakeUpstream::start(Behavior::Custom(truncated)).await;
+    serve_tcp(up.addr, big).await;
+    let ts = TestServer::start(&[&up]).await;
+    let packet = query_packet("big.example.", RecordType::TXT, 0x0a0a);
+
+    let udp = udp_exchange(ts.addr, &packet).await;
+    assert!(udp.metadata.truncation);
+    assert!(udp.answers.is_empty());
+
+    let mut stream = TcpStream::connect(ts.tcp_addr).await.unwrap();
+    tcp_send(&mut stream, &packet).await;
+    let tcp = tcp_receive(&mut stream).await.unwrap();
+    assert!(!tcp.metadata.truncation);
+    assert_eq!((tcp.metadata.id, tcp.answers.len()), (0x0a0a, 10));
+    assert_eq!(up.queries(), 1, "the whole reply was cached");
+
+    // Further queries on the same connection
+    for id in 1..4 {
+        tcp_send(&mut stream, &query_packet("nas.home.", RecordType::A, id)).await;
+        let reply = tcp_receive(&mut stream).await.unwrap();
+        assert_eq!(reply.metadata.id, id);
+        assert_eq!(first_a(&reply).as_deref(), Some("192.168.1.50"));
+    }
+}
+
+#[tokio::test]
+async fn one_client_cannot_take_all_tcp_connections() {
+    let up = FakeUpstream::start(Behavior::answer([1, 2, 3, 4], 60)).await;
+    let ts = TestServer::start(&[&up]).await;
+    let packet = query_packet("nas.home.", RecordType::A, 1);
+    let mut open = Vec::new();
+    for _ in 0..MAX_TCP_CONNECTIONS_PER_IP {
+        let mut stream = TcpStream::connect(ts.tcp_addr).await.unwrap();
+        tcp_send(&mut stream, &packet).await;
+        assert!(tcp_receive(&mut stream).await.is_some());
+        open.push(stream);
+    }
+    let mut extra = TcpStream::connect(ts.tcp_addr).await.unwrap();
+    assert_eq!(extra.read(&mut [0u8; 1]).await.unwrap_or(0), 0, "closed");
+
+    // Closing connections makes room again
+    drop(open);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut stream = TcpStream::connect(ts.tcp_addr).await.unwrap();
+    tcp_send(&mut stream, &packet).await;
+    assert!(tcp_receive(&mut stream).await.is_some());
+}
+
+#[tokio::test]
+async fn replies_and_unsupported_packets_are_not_resolved() {
+    let up = FakeUpstream::start(Behavior::answer([1, 2, 3, 4], 60)).await;
+    let ts = TestServer::start(&[&up]).await;
+    let peer: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+
+    let reply = packet_with("a.example.", 1, |m| {
+        m.metadata.message_type = MessageType::Response;
+    });
+    assert!(ts.server.handle_packet(&reply, peer, true).await.is_none());
+
+    let notify = packet_with("a.example.", 2, |m| m.metadata.op_code = OpCode::Notify);
+    let answer = udp_exchange(ts.addr, &notify).await;
+    assert_eq!(answer.metadata.response_code, ResponseCode::NotImp);
+
+    let two = packet_with("a.example.", 3, |m| {
+        let q = m.queries[0].clone();
+        m.add_query(q);
+    });
+    let answer = udp_exchange(ts.addr, &two).await;
+    assert_eq!(answer.metadata.response_code, ResponseCode::FormErr);
+    assert_eq!(up.queries(), 0);
+}
+
+// --- Cache key and per-client reply -----------------------------------------
+
+#[tokio::test]
+async fn rare_types_and_dnssec_clients_have_their_own_entries() {
+    let up = FakeUpstream::start(Behavior::answer([1, 2, 3, 4], 300)).await;
+    let ts = TestServer::start(&[&up]).await;
+    let ask = |qtype: RecordType, dnssec_ok: Option<bool>| {
+        let mut m = Message::from_vec(&query_packet("x.example.", qtype, 9)).unwrap();
+        if let Some(dnssec_ok) = dnssec_ok {
+            let mut edns = Edns::new();
+            edns.set_dnssec_ok(dnssec_ok);
+            m.set_edns(edns);
+        }
+        let (addr, packet) = (ts.addr, m.to_vec().unwrap());
+        async move { udp_exchange(addr, &packet).await }
+    };
+    // URI (256) and LOC (29)
+    for code in [256, 29] {
+        let reply = ask(RecordType::Unknown(code), None).await;
+        assert_eq!(u16::from(reply.queries[0].query_type()), code);
+    }
+    assert_eq!(up.queries(), 2);
+
+    // EDNS without DO shares the plain entry, DO=1 does not
+    assert!(ask(RecordType::A, None).await.edns.is_none());
+    assert!(ask(RecordType::A, Some(false)).await.edns.is_some());
+    assert_eq!(up.queries(), 3);
+    assert!(ask(RecordType::A, Some(true)).await.edns.is_some());
+    assert_eq!(up.queries(), 4);
+    let sent = up.received();
+    let dnssec_ok = |i: usize| sent[i].edns.as_ref().unwrap().flags().dnssec_ok;
+    assert!(!dnssec_ok(2) && dnssec_ok(3));
+}
+
+#[tokio::test]
+async fn cached_reply_uses_the_spelling_of_the_request() {
+    let up = FakeUpstream::start(Behavior::answer([1, 2, 3, 4], 300)).await;
+    let ts = TestServer::start(&[&up]).await;
+    for name in ["host.example.", "HoSt.eXaMpLe.", "HOST.example."] {
+        let reply = ts.query(name, 1).await;
+        assert_eq!(reply.queries[0].name().to_ascii(), name);
+        assert_eq!(first_a(&reply).as_deref(), Some("1.2.3.4"));
+    }
+    assert_eq!(up.queries(), 1);
+}
+
+// --- Names that stay in the network -----------------------------------------
+
+#[tokio::test]
+async fn local_names_and_private_addresses_are_not_sent_upstream() {
+    let up = FakeUpstream::start(Behavior::answer([1, 2, 3, 4], 300)).await;
+    let ts = TestServer::start(&[&up]).await;
+    for qtype in [RecordType::AAAA, RecordType::HTTPS, RecordType::TXT] {
+        let reply = udp_exchange(ts.addr, &query_packet("nas.home.", qtype, 1)).await;
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        assert!(reply.answers.is_empty(), "{qtype}");
+    }
+    let ptr = query_packet("50.1.168.192.in-addr.arpa.", RecordType::PTR, 2);
+    let reply = udp_exchange(ts.addr, &ptr).await;
+    assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(up.queries(), 0);
+
+    let ptr = query_packet("8.8.8.8.in-addr.arpa.", RecordType::PTR, 3);
+    udp_exchange(ts.addr, &ptr).await;
+    assert_eq!(up.queries(), 1, "public addresses are still looked up");
+}
+
+// --- Clients of a dual-stack socket -----------------------------------------
+
+#[tokio::test]
+async fn ipv4_clients_of_an_ipv6_socket_are_recognised() {
+    let up = FakeUpstream::start(Behavior::answer([1, 2, 3, 4], 300)).await;
+    let ts = TestServer::start(&[&up]).await;
+    ts.filter.add_blocked("ads.example");
+    ts.bypass.replace_all(vec![ClientBypass {
+        id: 1,
+        client_ip: Some("192.168.1.20".to_string()),
+        client_mac: None,
+        device_name: None,
+        reason: None,
+        created_by: "admin".to_string(),
+        expires_at: None,
+        created_at: Utc::now(),
+    }]);
+    let packet = query_packet("ads.example.", RecordType::A, 1);
+    for (peer, expected) in [
+        ("[::ffff:192.168.1.20]:5000", "1.2.3.4"),
+        ("[::ffff:192.168.1.21]:5000", "0.0.0.0"),
+    ] {
+        let peer = peer.parse().unwrap();
+        let reply = ts.server.handle_packet(&packet, peer, true).await.unwrap();
+        let reply = Message::from_vec(&reply).unwrap();
+        assert_eq!(first_a(&reply).as_deref(), Some(expected));
+    }
+}
+
+// --- CNAME cloaking ---------------------------------------------------------
+
+/// `<name> CNAME cdn.example`, `cdn.example CNAME tracker.evil.example`, A
+fn cloaked(req: &Message) -> Vec<u8> {
+    use hickory_proto::rr::{rdata::CNAME, Name};
+    let bytes = crate::test_support::response(req, ResponseCode::NoError, None, 0);
+    let mut m = Message::from_vec(&bytes).unwrap();
+    let name = |n: &str| Name::from_ascii(n).unwrap();
+    let (cdn, tracker) = (name("cdn.example."), name("Tracker.evil.example."));
+    for (owner, data) in [
+        (
+            req.queries[0].name().clone(),
+            RData::CNAME(CNAME(cdn.clone())),
+        ),
+        (cdn, RData::CNAME(CNAME(tracker.clone()))),
+        (tracker, ip_rdata([5, 5, 5, 5].into())),
+    ] {
+        m.add_answer(Record::from_rdata(owner, 300, data));
+    }
+    m.to_vec().unwrap()
+}
+
+#[tokio::test]
+async fn alias_of_a_blocked_name_is_blocked() {
+    let up = FakeUpstream::start(Behavior::Custom(cloaked)).await;
+    let ts = TestServer::start(&[&up]).await;
+
+    let reply = ts.query("metrics.shop.example.", 1).await;
+    assert_eq!(reply.answers.len(), 3, "nothing blocked yet");
+
+    // From now on also for the cached reply, and for new ones
+    ts.filter.add_blocked("evil.example");
+    for name in ["metrics.shop.example.", "other.shop.example."] {
+        let reply = ts.query(name, 2).await;
+        assert_eq!(first_a(&reply).as_deref(), Some("0.0.0.0"), "{name}");
+        assert_eq!(reply.answers.len(), 1);
+    }
+    assert_eq!(up.queries(), 2);
+
+    // An own allow rule for the queried name or the target wins
+    ts.filter.add_allowed("shop.example");
+    assert_eq!(ts.query("metrics.shop.example.", 3).await.answers.len(), 3);
+    assert_eq!(
+        first_a(&ts.query("x.third.example.", 4).await).as_deref(),
+        Some("0.0.0.0")
+    );
+    ts.filter.add_allowed("tracker.evil.example");
+    assert_eq!(ts.query("x.third.example.", 5).await.answers.len(), 3);
 }
