@@ -73,8 +73,9 @@ export function mergeServerRows(
   }
 
   const rows = stored.map((q, idx): LogRow => {
-    const known =
-      (q.id !== undefined ? byId.get(q.id) : undefined) ?? liveByPrint.get(fingerprint(q))?.shift();
+    // Always take the live row of this entry out, or it would show up twice.
+    const live = liveByPrint.get(fingerprint(q))?.shift();
+    const known = (q.id !== undefined ? byId.get(q.id) : undefined) ?? live;
     return {
       ...q,
       key: known?.key ?? `stored-${q.id ?? `row-${idx}`}`,

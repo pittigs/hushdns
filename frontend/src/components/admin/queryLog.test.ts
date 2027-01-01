@@ -35,6 +35,15 @@ describe('mergeServerRows', () => {
     expect(rows.map((r) => r.key)).toEqual(['stored-3', 'live-2', 'stored-1']);
   });
 
+  it('does not list an entry twice when its live event came after a reload', () => {
+    const loaded = mergeServerRows([stored(1, 1)], [], ALL);
+    const event = live('live-1', 1);
+    const shown = addLiveRow(loaded, event);
+    // The next reload also passes the recent live events
+    const rows = mergeServerRows([stored(1, 1)], [event, ...shown], ALL);
+    expect(rows.map((r) => r.key)).toEqual(['stored-1']);
+  });
+
   it('drops live rows that do not match the filter or are older than a full response', () => {
     expect(
       mergeServerRows([], [live('live-1', 1)], { search: '', status: 'cached' })
