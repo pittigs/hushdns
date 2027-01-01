@@ -39,8 +39,18 @@ pub enum Scope {
 pub struct Report {
     /// Rules in the lists that were downloaded.
     pub loaded: usize,
-    /// Names of the lists that could not be downloaded.
-    pub failed: Vec<String>,
+    /// Id and name of the lists that could not be downloaded.
+    pub failed: Vec<(i64, String)>,
+}
+
+impl Report {
+    pub fn failed_names(&self) -> Vec<String> {
+        self.failed.iter().map(|(_, name)| name.clone()).collect()
+    }
+
+    pub fn has_failed(&self, id: i64) -> bool {
+        self.failed.iter().any(|(failed, _)| *failed == id)
+    }
 }
 
 pub struct ListReloader {
@@ -101,6 +111,13 @@ impl ListReloader {
             }
             result
         })
+    }
+
+    /// Stop using a list right away. Call this after the list was disabled or
+    /// deleted in the database; the reload that follows does the rest, but may
+    /// have to wait for running downloads.
+    pub fn deactivate(&self, id: i64) {
+        self.filter.remove_list(id);
     }
 
     /// Load all lists now and every 12 hours. Failed downloads are repeated
@@ -174,7 +191,7 @@ impl ListReloader {
                 Err(e) => {
                     warn!("Failed to refresh blocklist '{}': {e:#}", list.name);
                     self.stale().insert(list.id);
-                    report.failed.push(list.name);
+                    report.failed.push((list.id, list.name));
                 }
             }
         }
@@ -383,14 +400,17 @@ mod tests {
         server.fail("a");
         server.set("b", "b2.test");
         let report = lists.reload(Scope::All).await.unwrap();
-        assert_eq!(report.failed, ["a"]);
+        assert_eq!(report.failed_names(), ["a"]);
         assert_eq!(report.loaded, 1);
         assert!(filter.is_blocked("a.test"));
         assert!(filter.is_blocked("b2.test"));
         assert!(!filter.is_blocked("b.test"));
         // A page without rules (captive portal) counts as a failure too
         server.set("a", "<html>Please log in</html>");
-        assert_eq!(lists.reload(Scope::All).await.unwrap().failed, ["a"]);
+        assert_eq!(
+            lists.reload(Scope::All).await.unwrap().failed_names(),
+            ["a"]
+        );
         assert!(filter.is_blocked("a.test"));
     }
 
@@ -463,6 +483,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_list_stops_blocking_during_a_running_reload() {
+        let server = FakeServer::start().await;
+        let (db, filter) = (empty_db(), FilterEngine::new());
+        let a = server.add(&db, "a");
+        server.add(&db, "b");
+        server.set("a", "a.test\nboth.test");
+        server.set("b", "b.test\nboth.test");
+        let lists = ListReloader::new(db.clone(), filter.clone(), None);
+        lists.reload(Scope::All).await.unwrap();
+        assert_eq!(filter.count_rules().0, 3);
+
+        let pause = server.pause().await;
+        let running = lists.spawn_reload(Scope::All);
+        db.toggle_blocklist(a, false).unwrap();
+        lists.deactivate(a);
+        assert!(!filter.is_blocked("a.test"));
+        assert!(filter.is_blocked("b.test") && filter.is_blocked("both.test"));
+        assert_eq!(filter.count_rules().0, 2);
+        drop(pause);
+        running.await.unwrap().unwrap();
+        assert!(!filter.is_blocked("a.test"));
+    }
+
+    #[tokio::test]
     async fn restart_without_network_uses_the_stored_copy() {
         let server = FakeServer::start().await;
         let dir = temp_dir("copy");
@@ -510,7 +554,10 @@ mod tests {
 
         // A list added later that fails is retried as well
         let b = server.add(&db, "b");
-        assert_eq!(lists.reload(Scope::One(b)).await.unwrap().failed, ["b"]);
+        assert_eq!(
+            lists.reload(Scope::One(b)).await.unwrap().failed_names(),
+            ["b"]
+        );
         server.set("b", "b.test");
         wait_until("added list", || filter.is_blocked("b.test")).await;
     }

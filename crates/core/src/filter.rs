@@ -33,6 +33,21 @@ struct ListSet {
     unique: usize,
 }
 
+impl ListSet {
+    fn new(lists: Vec<(i64, Arc<DomainSet>)>) -> Self {
+        let unique = lists
+            .iter()
+            .enumerate()
+            .map(|(i, (_, set))| {
+                set.iter()
+                    .filter(|d| !lists[..i].iter().any(|(_, earlier)| earlier.contains(*d)))
+                    .count()
+            })
+            .sum();
+        Self { lists, unique }
+    }
+}
+
 #[derive(Default)]
 struct CustomRules {
     blocked: HashSet<String>,
@@ -114,16 +129,18 @@ impl FilterEngine {
 
     /// Replace all blocklists at once.
     pub fn replace_lists(&self, lists: Vec<(i64, Arc<DomainSet>)>) {
-        let unique = lists
-            .iter()
-            .enumerate()
-            .map(|(i, (_, set))| {
-                set.iter()
-                    .filter(|d| !lists[..i].iter().any(|(_, earlier)| earlier.contains(*d)))
-                    .count()
-            })
-            .sum();
-        self.lists.store(Arc::new(ListSet { lists, unique }));
+        self.lists.store(Arc::new(ListSet::new(lists)));
+    }
+
+    /// Remove one blocklist and keep the others.
+    pub fn remove_list(&self, id: i64) {
+        if self.list(id).is_none() {
+            return;
+        }
+        self.lists.rcu(|current| {
+            let rest = current.lists.iter().filter(|(other, _)| *other != id);
+            ListSet::new(rest.cloned().collect())
+        });
     }
 
     /// The domains currently active for list `id`.

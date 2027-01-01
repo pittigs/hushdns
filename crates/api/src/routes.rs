@@ -919,7 +919,7 @@ async fn add_list(
     };
 
     let report = state.lists.reload(Scope::One(id)).await?;
-    let ok = !report.failed.contains(&payload.name.trim().to_string());
+    let ok = !report.has_failed(id);
     Ok(Json(ListActionResult {
         ok,
         message: if ok {
@@ -930,7 +930,7 @@ async fn add_list(
                 payload.name
             )
         },
-        failed: report.failed,
+        failed: report.failed_names(),
     }))
 }
 
@@ -942,11 +942,17 @@ async fn toggle_list(
 ) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers).await?;
     let enabled = payload.enabled;
+    let lists = state.lists.clone();
     state
         .db
-        .call(move |db| db.toggle_blocklist(id, enabled))
+        .call(move |db| {
+            db.toggle_blocklist(id, enabled)?;
+            if !enabled {
+                lists.deactivate(id);
+            }
+            Ok(())
+        })
         .await?;
-
     state.lists.spawn_reload(Scope::Stale);
 
     Ok(Json(ActionResult {
@@ -961,7 +967,15 @@ async fn delete_list(
     Path(id): Path<i64>,
 ) -> Result<Json<ActionResult>, AppError> {
     ensure_admin(&state, &headers).await?;
-    state.db.call(move |db| db.delete_blocklist(id)).await?;
+    let lists = state.lists.clone();
+    state
+        .db
+        .call(move |db| {
+            db.delete_blocklist(id)?;
+            lists.deactivate(id);
+            Ok(())
+        })
+        .await?;
 
     state.lists.spawn_reload(Scope::Stale);
 
@@ -979,13 +993,13 @@ async fn refresh_lists(
     let report = state.lists.reload(Scope::All).await?;
     let mut message = format!("Refreshed blocklists ({} entries loaded)", report.loaded);
     if !report.failed.is_empty() {
-        message.push_str(&format!("; failed: {}", report.failed.join(", ")));
+        message.push_str(&format!("; failed: {}", report.failed_names().join(", ")));
     }
 
     Ok(Json(ListActionResult {
         ok: report.failed.is_empty(),
         message,
-        failed: report.failed,
+        failed: report.failed_names(),
     }))
 }
 
