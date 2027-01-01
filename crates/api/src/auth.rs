@@ -301,6 +301,15 @@ impl RateLimiter {
         queue.push_back(now);
         true
     }
+
+    /// How long a client that was just rejected has to wait for its next try.
+    pub fn retry_after(&self, key: &str, now: std::time::Instant) -> std::time::Duration {
+        let hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = hits.get(key).and_then(|queue| queue.front());
+        oldest.map_or(std::time::Duration::ZERO, |t| {
+            self.window.saturating_sub(now.duration_since(*t))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +335,10 @@ mod rate_limiter_tests {
         assert!(rl.try_acquire("a", t0));
         assert!(rl.try_acquire("a", t0 + Duration::from_secs(30)));
         assert!(!rl.try_acquire("a", t0 + Duration::from_secs(59)));
+        assert_eq!(
+            rl.retry_after("a", t0 + Duration::from_secs(59)),
+            Duration::from_secs(1)
+        );
         // First attempt expired, one slot frees up
         assert!(rl.try_acquire("a", t0 + Duration::from_secs(60)));
         assert!(!rl.try_acquire("a", t0 + Duration::from_secs(61)));

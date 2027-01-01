@@ -40,7 +40,8 @@ services:
       - WEB_PORT=8080
       - DNS_DB_PATH=/data/hushdns.db
       - DNS_UPSTREAMS=https://doh.dns.sb/dns-query,udp://185.222.222.222:53
-      # Optional: Setzt oder überschreibt beim Start das Admin-Passwort
+      # Optional: Admin-Passwort für den ersten Start. Ein bestehendes Passwort
+      # bleibt unverändert (Zurücksetzen: siehe README, DNS_RESET_ADMIN_PASSWORD).
       # - DNS_ADMIN_PASSWORD=sicheres-passwort
     # --------------------------------------------------------------------------
     # Netzwerk-Modus:

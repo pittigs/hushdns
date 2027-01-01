@@ -508,7 +508,9 @@ impl DnsServer {
         let client_ip = peer.ip().to_canonical();
         let client_mac = self.arp.lookup(client_ip);
         let client_ip = client_ip.to_string();
-        let domain = query.name().to_ascii().trim_end_matches('.').to_string();
+        // Lowercase, so statistics count every spelling as one domain.
+        let mut domain = query.name().to_ascii().to_ascii_lowercase();
+        domain.truncate(domain.trim_end_matches('.').len());
         let is_bypassed = self
             .bypass
             .active_bypass_for(&client_ip, client_mac.as_deref())

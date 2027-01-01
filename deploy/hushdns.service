@@ -15,14 +15,16 @@ StateDirectoryMode=0750
 WorkingDirectory=/var/lib/hushdns
 UMask=0077
 
-# Optional: Umgebungsvariablen wie DNS_UPSTREAMS, DNS_ADMIN_PASSWORD oder RUST_LOG
+# Standardwerte. Werte aus /etc/default/hushdns haben Vorrang; deshalb stehen
+# sie hier und nicht als Flags in ExecStart (Flags schlagen Umgebungsvariablen).
+Environment=DNS_LISTEN_ADDR=0.0.0.0
+Environment=DNS_PORT=53
+Environment=WEB_PORT=8080
+Environment=DNS_DB_PATH=/var/lib/hushdns/hushdns.db
+# Optional: eigene Werte, auch DNS_UPSTREAMS, DNS_ADMIN_PASSWORD oder RUST_LOG
 EnvironmentFile=-/etc/default/hushdns
 
-ExecStart=/usr/local/bin/hushdns \
-  --listen-addr 0.0.0.0 \
-  --dns-port 53 \
-  --web-port 8080 \
-  --db-path /var/lib/hushdns/hushdns.db
+ExecStart=/usr/local/bin/hushdns
 
 Restart=on-failure
 RestartSec=3s
