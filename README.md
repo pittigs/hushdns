@@ -58,6 +58,7 @@ flowchart TD
 - `crates/api` (`hushdns-api`): `axum`-Webserver, SQLite (`rusqlite` `bundled`) im WAL-Modus, PBKDF2-HMAC-SHA256-Passwort-Hashing (`ring`, 100.000 Iterationen) mit `HttpOnly`-Session-Cookies (`hushdns_session`) & Bearer-Support, WebSocket-Stream (`/api/ws`) sowie `rust-embed` für `frontend/dist`.
 - `crates/app` (`hushdns-app` -> Binary `hushdns`): CLI/ENV-Konfiguration via `clap`, Start-Initialisierung und automatischer Background-Task (alle 12 Stunden Blocklisten-Sync, alle 24 Stunden Bereinigung von Query-Logs > 30 Tage und abgelaufener Sessions).
 - `frontend`: React 18 + TypeScript + Vite + TailwindCSS + Lucide Icons.
+- [`tools/blocklist-lint`](tools/blocklist-lint/README.md): Optionales Prüftool für Blocklisten in der Sprache Blood (experimentell, nicht Teil des Binaries).
 
 ---
 
