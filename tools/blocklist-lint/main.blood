@@ -13,13 +13,11 @@ pub struct Args {
 pub fn render(report: Report, files: Vec<str>, summary: bool) -> str {
     let out = ""
     let invalid: u64 = 0
-    let ineffective: u64 = 0
     let duplicate: u64 = 0
     let covered: u64 = 0
     for f in report.findings {
         let text = match f.problem {
             .Invalid { text } => { invalid += 1; "ungültig: $text" },
-            .Ineffective { domain } => { ineffective += 1; "wirkungslos: $domain" },
             .Duplicate { domain, first } => {
                 duplicate += 1
                 "doppelt: $domain (zuerst in ${place(report.rules[first], files)})"
@@ -32,7 +30,7 @@ pub fn render(report: Report, files: Vec<str>, summary: bool) -> str {
         if !summary { out.push("${files[f.file]}:${f.line}: $text\n") }
     }
     out.push("${report.rules.len()} Regeln, ${report.unique} eindeutig, ${report.ignored} ignoriert; ")
-    out.push("$invalid ungültig, $ineffective wirkungslos, $duplicate doppelt, $covered abgedeckt\n")
+    out.push("$invalid ungültig, $duplicate doppelt, $covered abgedeckt\n")
     out
 }
 

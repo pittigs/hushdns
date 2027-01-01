@@ -1,7 +1,8 @@
 use clap::Parser;
 use hushdns_api::auth::{generate_session_token, hash_password, SetupToken};
 use hushdns_api::db::Database;
-use hushdns_api::routes::{reload_all_filters, sync_bypasses, sync_local_dns, AppState};
+use hushdns_api::lists::{ListReloader, FIRST_RETRY};
+use hushdns_api::routes::{sync_bypasses, sync_custom_rules, sync_local_dns, AppState};
 use hushdns_core::arp::ArpTable;
 use hushdns_core::bypass::BypassManager;
 use hushdns_core::filter::FilterEngine;
@@ -161,16 +162,9 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let filter = FilterEngine::new();
-    // Baseline test domains & persisted custom rules immediately
-    filter.add_blocked("doubleclick.net");
-    filter.add_blocked("google-analytics.com");
-    for rule in db.list_rules()? {
-        if rule.rule_type == "allow" {
-            filter.add_allowed(&rule.domain);
-        } else {
-            filter.add_blocked(&rule.domain);
-        }
-    }
+    sync_custom_rules(&db, &filter)?;
+    let lists = ListReloader::new(db.clone(), filter.clone(), Some(lists_dir(&args.db_path)));
+    lists.load_cached()?;
 
     let arp = ArpTable::new();
     arp.clone().spawn_background_refresh(15);
@@ -181,19 +175,11 @@ async fn main() -> anyhow::Result<()> {
     let local_dns = LocalDnsStore::new();
     sync_local_dns(&db, &local_dns)?;
 
-    // Sync enabled remote blocklists in the background so startup is instant
+    // Blocklist downloads run in the background so startup is instant
     if !args.skip_initial_sync {
-        let bg_db = db.clone();
-        let bg_filter = filter.clone();
-        tokio::spawn(async move {
-            if let Err(e) = reload_all_filters(&bg_db, &bg_filter).await {
-                warn!("Initial blocklist sync failed: {}", e);
-            }
-        });
+        lists.spawn_schedule(FIRST_RETRY);
     }
-
-    // Background maintenance: 12h blocklist reload + 24h DB pruning
-    spawn_maintenance_task(db.clone(), filter.clone(), args.skip_initial_sync);
+    spawn_maintenance_task(db.clone());
 
     let upstream = resolve_initial_upstreams(&db, &args.upstream)?;
     info!(
@@ -224,6 +210,7 @@ async fn main() -> anyhow::Result<()> {
     let api_state = AppState {
         db,
         filter,
+        lists,
         dns_server: dns_server.clone(),
         bypass,
         arp,
@@ -290,50 +277,44 @@ fn resolve_initial_upstreams(
 /// Retention for query logs, rollups and bypass history (privacy, 3h).
 const RETENTION_DAYS: i64 = 30;
 
-fn spawn_maintenance_task(db: Database, filter: Arc<FilterEngine>, skip_initial_sync: bool) {
+fn spawn_maintenance_task(db: Database) {
     tokio::spawn(async move {
-        let twelve_hours = std::time::Duration::from_secs(12 * 3600);
         let twenty_four_hours = std::time::Duration::from_secs(24 * 3600);
-        let mut blocklist_interval =
-            tokio::time::interval_at(tokio::time::Instant::now() + twelve_hours, twelve_hours);
         // First prune shortly after startup: a process restarted more often
         // than every 24h would otherwise never enforce the retention period.
         let mut prune_interval = tokio::time::interval_at(
             tokio::time::Instant::now() + std::time::Duration::from_secs(300),
             twenty_four_hours,
         );
-        blocklist_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         prune_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            tokio::select! {
-                _ = blocklist_interval.tick() => {
-                    if !skip_initial_sync {
-                        info!("Running scheduled 12h blocklist reload");
-                        if let Err(e) = reload_all_filters(&db, &filter).await {
-                            warn!("Scheduled blocklist reload failed: {}", e);
-                        }
-                    }
+            prune_interval.tick().await;
+            info!("Running scheduled 24h database maintenance");
+            match db.call(|db| db.prune_old_queries(RETENTION_DAYS)).await {
+                Ok(deleted) => {
+                    info!("Pruned {deleted} query logs older than {RETENTION_DAYS} days")
                 }
-                _ = prune_interval.tick() => {
-                    info!("Running scheduled 24h database maintenance");
-                    match db.call(|db| db.prune_old_queries(RETENTION_DAYS)).await {
-                        Ok(deleted) => info!("Pruned {deleted} query logs older than {RETENTION_DAYS} days"),
-                        Err(e) => warn!("Failed to prune old query logs: {:#}", e),
-                    }
-                    match db.call(|db| db.prune_old_bypass_data(RETENTION_DAYS)).await {
-                        Ok((requests, bypasses)) => info!(
-                            "Pruned {requests} bypass requests and {bypasses} inactive bypasses older than {RETENTION_DAYS} days"
-                        ),
-                        Err(e) => warn!("Failed to prune old bypass data: {:#}", e),
-                    }
-                    if let Err(e) = db.call(|db| db.prune_expired_sessions()).await {
-                        warn!("Failed to prune expired sessions: {:#}", e);
-                    }
-                }
+                Err(e) => warn!("Failed to prune old query logs: {:#}", e),
+            }
+            match db.call(|db| db.prune_old_bypass_data(RETENTION_DAYS)).await {
+                Ok((requests, bypasses)) => info!(
+                    "Pruned {requests} bypass requests and {bypasses} inactive bypasses older than {RETENTION_DAYS} days"
+                ),
+                Err(e) => warn!("Failed to prune old bypass data: {:#}", e),
+            }
+            if let Err(e) = db.call(|db| db.prune_expired_sessions()).await {
+                warn!("Failed to prune expired sessions: {:#}", e);
             }
         }
     });
+}
+
+/// Folder for the blocklist copies, next to the database (`hushdns.db-lists`).
+fn lists_dir(db_path: &Path) -> PathBuf {
+    let mut dir = db_path.as_os_str().to_owned();
+    dir.push("-lists");
+    dir.into()
 }
 
 /// Default database file name before the project was renamed to hushdns.

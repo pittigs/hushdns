@@ -440,7 +440,7 @@ impl DnsServer {
         };
 
         bump(&self.metrics.total_queries);
-        let domain = query.name().to_utf8().trim_end_matches('.').to_string();
+        let domain = query.name().to_ascii().trim_end_matches('.').to_string();
         let qtype = query.query_type();
         let qtype_str = qtype.to_string();
         let client_ip = peer.ip().to_string();

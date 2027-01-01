@@ -115,6 +115,22 @@ async fn udp_blocked_answer_is_null_ip_without_upstream() {
 }
 
 #[tokio::test]
+async fn udp_punycode_names_match_rules_in_both_spellings() {
+    let up = FakeUpstream::start(Behavior::answer([1, 2, 3, 4], 60)).await;
+    let ts = TestServer::start(&[&up]).await;
+    ts.filter.add_blocked("xn--bcher-kva.example");
+    ts.filter.add_blocked("münchen.example");
+
+    for name in ["xn--bcher-kva.example.", "www.XN--MNCHEN-3YA.example."] {
+        let resp = ts.query(name, 0x0303).await;
+        assert_eq!(first_a(&resp).as_deref(), Some("0.0.0.0"), "{name}");
+    }
+    ts.filter.add_allowed("bücher.example");
+    let resp = ts.query("xn--bcher-kva.example.", 0x0304).await;
+    assert_eq!(first_a(&resp).as_deref(), Some("1.2.3.4"));
+}
+
+#[tokio::test]
 async fn udp_upstream_answer_then_cache_hit() {
     let up = FakeUpstream::start(Behavior::answer([93, 184, 216, 34], 300)).await;
     let ts = TestServer::start(&[&up]).await;

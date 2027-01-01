@@ -1,3 +1,4 @@
+use crate::domain::normalize_domain;
 pub use hickory_proto::rr::RecordType;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -31,11 +32,10 @@ impl LocalDnsStore {
     pub fn replace_all(&self, records: &[LocalDnsRecord]) {
         let mut next = HashMap::with_capacity(records.len());
         for rec in records {
-            let domain = rec.domain.trim().trim_end_matches('.').to_ascii_lowercase();
-            let rtype = rec.record_type.trim().to_ascii_uppercase();
-            if domain.is_empty() {
+            let Some(domain) = normalize_domain(&rec.domain) else {
                 continue;
-            }
+            };
+            let rtype = rec.record_type.trim().to_ascii_uppercase();
             let Ok(ip) = rec.value.trim().parse::<IpAddr>() else {
                 continue;
             };
@@ -62,7 +62,7 @@ impl LocalDnsStore {
             return None;
         }
 
-        let clean_domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let clean_domain = normalize_domain(domain)?;
         let &(ip, ttl) = guard.get(&(clean_domain, rtype.to_string()))?;
         match (qtype, ip) {
             (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_)) => Some((ip, ttl)),
@@ -113,6 +113,10 @@ mod tests {
         );
         assert_eq!(store.lookup("nas.local", RecordType::TXT), None);
         assert_eq!(store.lookup("bad.local", RecordType::A), None);
+
+        // International names match in both spellings
+        store.replace_all(&[make_record(4, "büro.example", "A", "192.168.1.51", 300)]);
+        assert!(store.lookup("xn--bro-hoa.example", RecordType::A).is_some());
 
         // Replacing clears old entries
         store.replace_all(&[]);

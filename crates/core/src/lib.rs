@@ -4,6 +4,7 @@
 pub mod arp;
 pub mod bypass;
 pub mod cache;
+pub mod domain;
 pub mod filter;
 pub mod local_dns;
 pub mod metrics;
