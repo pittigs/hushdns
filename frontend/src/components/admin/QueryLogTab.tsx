@@ -1,12 +1,13 @@
 import React from 'react';
 import { Search } from 'lucide-react';
 import { api, QueryRecord } from '../../api';
+import type { LogRow } from './queryLog';
 import type { AdminTabContext } from './types';
 import { formatMs } from '../../format';
 import { btnDangerSm, btnSecondarySm, input, panel, table, tbody, td, th, thead } from '../ui';
 
 interface QueryLogTabProps extends AdminTabContext {
-  queries: QueryRecord[];
+  queries: LogRow[];
   search: string;
   onSearchChange: (value: string) => void;
   statusFilter: string;
@@ -99,8 +100,8 @@ export default function QueryLogTab({
                 </td>
               </tr>
             ) : (
-              queries.map((q, idx) => (
-                <tr key={`${q.timestamp}-${q.domain}-${idx}`} className="hover:bg-paper/60">
+              queries.map((q) => (
+                <tr key={q.key} className="hover:bg-paper/60">
                   <td className={`${td} whitespace-nowrap font-mono tabular-nums text-muted`}>
                     {new Date(q.timestamp).toLocaleTimeString('de-DE')}
                   </td>

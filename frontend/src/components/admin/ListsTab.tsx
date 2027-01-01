@@ -2,8 +2,9 @@ import React, { useState } from 'react';
 import { RefreshCw, Trash2 } from 'lucide-react';
 import { api, BlocklistRecord } from '../../api';
 import type { AdminTabContext } from './types';
+import { useBusyKeys } from './useBusyKeys';
 import { formatCount } from '../../format';
-import { btnIconDanger, btnPrimary, btnSecondary, input, panel } from '../ui';
+import { btnIconDanger, btnPrimary, btnSecondary, input, panel, warnBox } from '../ui';
 
 interface ListsTabProps extends AdminTabContext {
   lists: BlocklistRecord[];
@@ -20,19 +21,29 @@ export default function ListsTab({
 }: ListsTabProps) {
   const [newListName, setNewListName] = useState('');
   const [newListUrl, setNewListUrl] = useState('');
-  const [refreshing, setRefreshing] = useState(false);
+  const [downloadWarning, setDownloadWarning] = useState<string | null>(null);
+  const { isBusy, run } = useBusyKeys();
+  const adding = isBusy('add');
+  const refreshing = isBusy('refresh');
 
   const reloadAll = () => Promise.all([reloadLists(), reloadStats()]);
 
-  const handleAddList = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const addList = async () => {
     if (!newListName.trim() || !newListUrl.trim()) return;
+    setDownloadWarning(null);
     try {
-      await api.addList(newListName.trim(), newListUrl.trim());
+      const res = await api.addList(newListName.trim(), newListUrl.trim());
       setNewListName('');
       setNewListUrl('');
       await reloadAll();
-      showToast('Blockliste hinzugefügt & geladen');
+      if (res.failed?.length) {
+        setDownloadWarning(
+          `Blockliste hinzugefügt, aber der Download ist fehlgeschlagen: ${res.failed.join(', ')}`
+        );
+        return;
+      }
+      // Older servers do not report failed downloads: do not claim success then.
+      showToast(res.failed ? 'Blockliste hinzugefügt & geladen' : 'Blockliste hinzugefügt');
     } catch (e) {
       reportError(e, 'Blockliste konnte nicht hinzugefügt werden');
     }
@@ -58,24 +69,33 @@ export default function ListsTab({
     }
   };
 
-  const handleRefreshLists = async () => {
-    setRefreshing(true);
+  const refreshLists = async () => {
+    setDownloadWarning(null);
     try {
       const res = await api.refreshLists();
       await reloadAll();
+      if (res.failed?.length) {
+        setDownloadWarning(
+          `Nicht alle Blocklisten wurden aktualisiert. Download fehlgeschlagen: ${res.failed.join(', ')}`
+        );
+        return;
+      }
       showToast(res.message);
     } catch (e) {
       reportError(e, 'Blocklisten konnten nicht aktualisiert werden.');
-    } finally {
-      setRefreshing(false);
     }
+  };
+
+  const handleAddList = (e: React.FormEvent) => {
+    e.preventDefault();
+    void run('add', addList);
   };
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-base font-semibold text-ink">Remote-Blocklisten (Hosts / Adblock)</h2>
-        <button onClick={handleRefreshLists} disabled={refreshing} className={btnSecondary}>
+        <button onClick={() => void run('refresh', refreshLists)} disabled={refreshing} className={btnSecondary}>
           <RefreshCw
             className={`h-4 w-4 text-muted ${refreshing ? 'animate-spin' : ''}`}
             aria-hidden="true"
@@ -83,6 +103,12 @@ export default function ListsTab({
           {refreshing ? 'Aktualisiere…' : 'Alle Listen jetzt aktualisieren'}
         </button>
       </div>
+
+      {downloadWarning && (
+        <div role="alert" className={warnBox}>
+          {downloadWarning}
+        </div>
+      )}
 
       <form onSubmit={handleAddList} className={`${panel} grid grid-cols-1 gap-3 p-4 sm:grid-cols-12`}>
         <label htmlFor="new-list-name" className="sr-only">
@@ -107,8 +133,8 @@ export default function ListsTab({
           placeholder="https://…/pro.plus.txt"
           className={`${input} font-mono placeholder:font-sans sm:col-span-6`}
         />
-        <button type="submit" className={`${btnPrimary} sm:col-span-2`}>
-          Hinzufügen
+        <button type="submit" disabled={adding} className={`${btnPrimary} sm:col-span-2`}>
+          {adding ? 'Lade…' : 'Hinzufügen'}
         </button>
       </form>
 

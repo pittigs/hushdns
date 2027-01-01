@@ -13,6 +13,8 @@ interface AdminHeaderProps {
   tab: AdminTab;
   onTabChange: (tab: AdminTab) => void;
   stats: DashboardStats | null;
+  /** The last stats request failed, so `stats` may be outdated. */
+  statsFailed: boolean;
   wsConnected: boolean;
   pendingCount: number;
   onOpenPortal: () => void;
@@ -20,10 +22,32 @@ interface AdminHeaderProps {
   onLogout: () => void;
 }
 
+const PROTECTION = {
+  active: {
+    label: 'Schutz aktiv',
+    hint: 'klicken zum Pausieren',
+    action: 'Klicken zum Pausieren',
+    dot: 'bg-ok',
+  },
+  paused: {
+    label: 'Blocking pausiert',
+    hint: 'klicken zum Fortsetzen',
+    action: 'Klicken zum Fortsetzen',
+    dot: 'bg-warn',
+  },
+  unknown: {
+    label: 'Status unbekannt',
+    hint: 'noch keine aktuelle Antwort vom Server',
+    action: 'Noch keine aktuelle Antwort vom Server',
+    dot: 'bg-muted',
+  },
+};
+
 export default function AdminHeader({
   tab,
   onTabChange,
   stats,
+  statsFailed,
   wsConnected,
   pendingCount,
   onOpenPortal,
@@ -54,7 +78,10 @@ export default function AdminHeader({
     document.getElementById(`admin-tab-${id}`)?.focus();
   };
 
-  const paused = Boolean(stats?.blocking_paused);
+  // Never claim active protection without a current answer from the server.
+  const protection =
+    !stats || statsFailed ? 'unknown' : stats.blocking_paused ? 'paused' : 'active';
+  const { label: protectionLabel, hint, action, dot } = PROTECTION[protection];
 
   return (
     <header className="border-b border-line bg-paper">
@@ -85,19 +112,16 @@ export default function AdminHeader({
           <button
             type="button"
             onClick={onTogglePause}
-            aria-label={
-              paused
-                ? 'Blocking pausiert – klicken zum Fortsetzen'
-                : 'Schutz aktiv – klicken zum Pausieren'
-            }
-            title={paused ? 'Klicken zum Fortsetzen' : 'Klicken zum Pausieren'}
-            className={`${btnSecondarySm} ${paused ? 'border-warn/50' : ''}`}
+            disabled={protection === 'unknown'}
+            aria-label={`${protectionLabel} – ${hint}`}
+            title={action}
+            className={`${btnSecondarySm} ${protection === 'paused' ? 'border-warn/50' : ''}`}
           >
             <span
               aria-hidden="true"
-              className={`inline-block h-2 w-2 rounded-full ${paused ? 'bg-warn' : 'bg-ok'}`}
+              className={`inline-block h-2 w-2 rounded-full ${dot}`}
             />
-            {paused ? 'Blocking pausiert' : 'Schutz aktiv'}
+            {protectionLabel}
           </button>
 
           <button type="button" onClick={onOpenPortal} className={btnSecondarySm}>

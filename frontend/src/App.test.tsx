@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import App from './App';
 import { installFetchRoutes } from './test/fetchMock';
 
@@ -31,5 +32,22 @@ describe('App routing', () => {
     });
     render(<App />);
     expect(await screen.findByLabelText('Grund / Beschreibung (optional)')).toBeInTheDocument();
+  });
+
+  it('offers a retry instead of the login when the auth status fails (#34)', async () => {
+    window.history.pushState({}, '', '/admin');
+    let fail = true;
+    installFetchRoutes({
+      '/api/auth/status': () =>
+        fail ? { status: 500, body: '' } : { body: { configured: true, authenticated: false } },
+    });
+    render(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Sitzung konnte nicht geprüft werden.'
+    );
+    expect(screen.queryByRole('heading', { name: 'Admin-Anmeldung' })).not.toBeInTheDocument();
+    fail = false;
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Erneut versuchen' }));
+    expect(await screen.findByRole('heading', { name: 'Admin-Anmeldung' })).toBeInTheDocument();
   });
 });

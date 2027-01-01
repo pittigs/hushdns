@@ -17,10 +17,11 @@ export function validateUpstreamUrl(raw: string): string | null {
     return 'Bitte eine Upstream-URL eingeben.';
   }
   const lower = trimmed.toLowerCase();
-  const hasValidScheme =
-    lower.startsWith('https://') || lower.startsWith('quic://') || lower.startsWith('udp://');
+  const hasValidScheme = ['https://', 'quic://', 'doq://', 'udp://'].some((scheme) =>
+    lower.startsWith(scheme)
+  );
   if (!hasValidScheme) {
-    return 'Upstream muss mit https://, quic:// oder udp:// beginnen.';
+    return 'Upstream muss mit https://, quic://, doq:// oder udp:// beginnen.';
   }
   const afterScheme = trimmed.slice(trimmed.indexOf('://') + 3).trim();
   if (!afterScheme || /\s/.test(trimmed)) {
@@ -38,7 +39,7 @@ export function getProtocolBadge(upstream: string): { label: string; badgeClass:
       badgeClass: 'text-ink',
     };
   }
-  if (lower.startsWith('quic://')) {
+  if (lower.startsWith('quic://') || lower.startsWith('doq://')) {
     return {
       label: 'DoQ',
       badgeClass: 'text-ink',
